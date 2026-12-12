@@ -18,6 +18,56 @@ import .status-codes
 import .web-socket
 
 /**
+A TLS implementation for secure connections of a $Client.
+
+By default, a $Client uses the SDK's `tls` library. Give an implementation
+  of this interface to the client to use a different TLS implementation,
+  for example one written in Toit, which also works with firmware built
+  without the SDK's native TLS support.
+
+The TLS implementation is responsible for verifying the server's
+  certificate, and for resuming sessions if it supports that.
+*/
+interface TlsWrapper:
+  /**
+  Wraps the connected TCP $socket in a TLS client connection.
+
+  The $server-name is the name the server's certificate must be valid for.
+    It should also be sent in the server name indication (SNI) extension.
+
+  The returned socket may perform the TLS handshake lazily, on its first
+    read or write.
+  */
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket
+
+/**
+A $TlsWrapper that uses the SDK's `tls` library.
+
+This is the default TLS implementation of a $Client.
+*/
+class SdkTlsWrapper implements TlsWrapper:
+  certificate_/tls.Certificate?
+  root-certificates_/List
+
+  /**
+  Constructs a TLS implementation that uses the SDK's `tls` library.
+
+  The $certificate is for the rare case where the client authenticates itself.
+
+  The $root-certificates are used in addition to the installed root
+    certificates to verify the server's certificate.
+  */
+  constructor --certificate/tls.Certificate?=null --root-certificates/List=[]:
+    certificate_ = certificate
+    root-certificates_ = root-certificates
+
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket:
+    return tls.Socket.client socket
+        --server-name=server-name
+        --certificate=certificate_
+        --root-certificates=root-certificates_
+
+/**
 HTTP Client.
 
 # Get
@@ -103,9 +153,8 @@ class Client:
 
   use-tls-by-default_ ::= false
   allow-insecure-redirects_/bool
-  certificate_/tls.Certificate? ::= null
   server-name_/string? ::= null
-  root-certificates_/List ::= []
+  tls-wrapper_/TlsWrapper
   connection_/Connection? := null
   security-store_/SecurityStore
   sensitive-headers_/List
@@ -123,6 +172,15 @@ class Client:
   The $root-certificates parameter is nowadays mostly unused, as the
     recommended way to provide root certificates is to `install` them
     instead.
+
+  Secure connections use the SDK's `tls` library ($SdkTlsWrapper), unless
+    a different $tls implementation is given. The $root-certificates
+    are only used by the default implementation, so they can't be combined
+    with a $tls implementation. Session state is only stored in the
+    $security-store by the default implementation; other implementations
+    must resume sessions themselves. Programs that give a $tls
+    implementation don't contain the SDK's TLS code (when compiled with
+    `-O2`).
 
   The client will default to an insecure HTTP connection, but this can be
     overridden by a redirect or a URI specifying a secure scheme. Therefore
@@ -162,12 +220,15 @@ class Client:
       --root-certificates/List=[]
       --security-store/SecurityStore=SecurityStoreInMemory
       --allow-insecure-redirects/bool=false
-      --sensitive-headers/List=[]:
+      --sensitive-headers/List=[]
+      --tls/TlsWrapper=(SdkTlsWrapper --root-certificates=root-certificates):
+    if tls is not SdkTlsWrapper and not root-certificates.is-empty:
+      throw "INVALID_ARGUMENT"
     interface_ = network
+    tls-wrapper_ = tls
     security-store_ = security-store
     allow-insecure-redirects_ = allow-insecure-redirects
     sensitive-headers_ = sensitive-headers.copy
-    root-certificates_ = root-certificates
     add-finalizer this:: this.finalize_
 
   /**
@@ -185,6 +246,10 @@ class Client:
   The $allow-insecure-redirects option has the same meaning as in $constructor.
 
   The $sensitive-headers list has the same meaning as in $constructor.
+
+  The $tls option has the same meaning as in $constructor. A client
+    $certificate can't be combined with it; configure client
+    authentication in the $tls implementation instead.
   */
   constructor.tls .interface_
       --root-certificates/List=[]
@@ -192,14 +257,16 @@ class Client:
       --certificate/tls.Certificate?=null
       --security-store/SecurityStore=SecurityStoreInMemory
       --allow-insecure-redirects/bool=false
-      --sensitive-headers/List=[]:
+      --sensitive-headers/List=[]
+      --tls/TlsWrapper=(SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates):
+    if tls is not SdkTlsWrapper and (certificate or not root-certificates.is-empty):
+      throw "INVALID_ARGUMENT"
+    tls-wrapper_ = tls
     security-store_ = security-store
     allow-insecure-redirects_ = allow-insecure-redirects
     sensitive-headers_ = sensitive-headers.copy
     use-tls-by-default_ = true
-    root-certificates_ = root-certificates
     server-name_ = server-name
-    certificate_ = certificate
     add-finalizer this:: this.finalize_
 
   /**
@@ -879,10 +946,7 @@ class Client:
     socket/tcp.Socket := interface_.tcp-connect location.host location.port
     if location.use-tls:
       // Wrap the socket in TLS.
-      socket = tls.Socket.client socket
-        --server-name=server-name_ or location.host
-        --certificate=certificate_
-        --root-certificates=root-certificates_
+      socket = tls-wrapper_.wrap socket --server-name=(server-name_ or location.host)
     connection_ = Connection socket --location=location --host=location.host-with-port
     return false
 
