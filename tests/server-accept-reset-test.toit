@@ -32,7 +32,7 @@ class ResetThenFailServerSocket implements tcp.ServerSocket:
   local-address -> net.SocketAddress:
     unreachable
 
-  accept -> tcp.Socket?:
+  accept -> tcp.Socket:
     if first-accept_:
       first-accept_ = false
       return socket_
