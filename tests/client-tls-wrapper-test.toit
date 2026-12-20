@@ -26,6 +26,7 @@ main:
   test-server-name
   test-reuse
   test-invalid-arguments
+  test-wrap-failure
 
 written socket/MemorySocket -> string:
   return socket.out.buffer.bytes.to-string
@@ -78,3 +79,25 @@ test-invalid-arguments:
     http.Client network --tls=RecordingTls --root-certificates=["root"]
   expect-throw "INVALID_ARGUMENT":
     http.Client.tls network --tls=RecordingTls --root-certificates=["root"]
+  expect-throw "INVALID_ARGUMENT":
+    http.Client network --tls=http.SdkTlsWrapper --root-certificates=["root"]
+  expect-throw "INVALID_ARGUMENT":
+    http.Client.tls network --tls=http.SdkTlsWrapper --root-certificates=["root"]
+  // The same arguments must still work when --tls is omitted.
+  (http.Client network --root-certificates=["root"]).close
+  (http.Client.tls network --root-certificates=["root"]).close
+
+class FailingTls implements http.TlsWrapper:
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket:
+    throw "WRAP_FAILED"
+
+test-wrap-failure:
+  socket := MemorySocket
+  store := http.SecurityStoreInMemory
+  store.store-session-data "secure.example" 443 #[42]
+  client := http.Client (ScriptedNetwork [socket]) --tls=FailingTls --security-store=store
+  expect-throw "WRAP_FAILED":
+    client.get --uri="https://secure.example/"
+  expect socket.closed
+  expect-equals #[42] (store.retrieve-session-data "secure.example" 443)
+  client.close

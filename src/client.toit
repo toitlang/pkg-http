@@ -36,7 +36,8 @@ interface TlsWrapper:
     It should also be sent in the server name indication (SNI) extension.
 
   The returned socket may perform the TLS handshake lazily, on its first
-    read or write.
+    read or write. On success it owns the underlying socket. If wrapping
+    throws, the client closes the underlying socket.
   */
   wrap socket/tcp.Socket --server-name/string -> tcp.Socket
 
@@ -54,8 +55,8 @@ class SdkTlsWrapper implements TlsWrapper:
 
   The $certificate is for the rare case where the client authenticates itself.
 
-  The $root-certificates are used in addition to the installed root
-    certificates to verify the server's certificate.
+  When $root-certificates is nonempty, only those roots are used to verify
+    the server. Otherwise the installed roots are used.
   */
   constructor --certificate/tls.Certificate?=null --root-certificates/List=[]:
     certificate_ = certificate
@@ -66,6 +67,12 @@ class SdkTlsWrapper implements TlsWrapper:
         --server-name=server-name
         --certificate=certificate_
         --root-certificates=root-certificates_
+
+// Distinguish an omitted --tls from an explicitly configured SdkTlsWrapper.
+// Keep construction in the default argument so custom clients can omit SDK TLS.
+class DefaultTlsWrapper_ extends SdkTlsWrapper:
+  constructor --certificate/tls.Certificate?=null --root-certificates/List:
+    super --certificate=certificate --root-certificates=root-certificates
 
 /**
 HTTP Client.
@@ -177,10 +184,9 @@ class Client:
     a different $tls implementation is given. The $root-certificates
     are only used by the default implementation, so they can't be combined
     with a $tls implementation. Session state is only stored in the
-    $security-store by the default implementation; other implementations
-    must resume sessions themselves. Programs that give a $tls
-    implementation don't contain the SDK's TLS code (when compiled with
-    `-O2`).
+    $security-store for $SdkTlsWrapper. Other implementations manage
+    their own sessions. With `-O2`, a custom implementation lets the
+    compiler omit unused SDK TLS code.
 
   The client will default to an insecure HTTP connection, but this can be
     overridden by a redirect or a URI specifying a secure scheme. Therefore
@@ -221,8 +227,8 @@ class Client:
       --security-store/SecurityStore=SecurityStoreInMemory
       --allow-insecure-redirects/bool=false
       --sensitive-headers/List=[]
-      --tls/TlsWrapper=(SdkTlsWrapper --root-certificates=root-certificates):
-    if tls is not SdkTlsWrapper and not root-certificates.is-empty:
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --root-certificates=root-certificates):
+    if tls is not DefaultTlsWrapper_ and not root-certificates.is-empty:
       throw "INVALID_ARGUMENT"
     interface_ = network
     tls-wrapper_ = tls
@@ -258,8 +264,8 @@ class Client:
       --security-store/SecurityStore=SecurityStoreInMemory
       --allow-insecure-redirects/bool=false
       --sensitive-headers/List=[]
-      --tls/TlsWrapper=(SdkTlsWrapper --certificate=certificate --root-certificates=root-certificates):
-    if tls is not SdkTlsWrapper and (certificate or not root-certificates.is-empty):
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --certificate=certificate --root-certificates=root-certificates):
+    if tls is not DefaultTlsWrapper_ and (certificate or not root-certificates.is-empty):
       throw "INVALID_ARGUMENT"
     tls-wrapper_ = tls
     security-store_ = security-store
@@ -887,6 +893,7 @@ class Client:
     // We try to reuse an existing connection to a server, but a web server can
     // lose interest in a long-running connection at any time and close it, so
     // if it fails we need to reconnect.
+    sdk-tls := location.use-tls and tls-wrapper_ is SdkTlsWrapper
     success := false
     try:
       // Three attempts.  One with a reused connection, one with reused session
@@ -899,9 +906,9 @@ class Client:
             or ((not reused
                   or not retry-on-connection-close
                   or not is-close-exception_ it)
-                and it != "RESUME_FAILED")):
+                and (not sdk-tls or it != "RESUME_FAILED"))):
           sock := connection_.socket_
-          if sock is tls.Socket and not reused:
+          if sdk-tls and not reused and sock is tls.Socket:
             tls-socket := sock as tls.Socket
             use-stored-session-state_ tls-socket location
             tls-socket.handshake
@@ -913,10 +920,10 @@ class Client:
         connection_.close
         connection_ = null
         // Don't try again with session data if the connection attempt failed.
-        if not reused: security-store_.delete-session-data location.host location.port
+        if sdk-tls and not reused: security-store_.delete-session-data location.host location.port
     finally:
       if not success:
-        security-store_.delete-session-data location.host location.port
+        if sdk-tls: security-store_.delete-session-data location.host location.port
         if connection_:
           connection_.close
           connection_ = null
@@ -944,10 +951,12 @@ class Client:
         connection_.close
     connection_ = null
     socket/tcp.Socket := interface_.tcp-connect location.host location.port
-    if location.use-tls:
-      // Wrap the socket in TLS.
-      socket = tls-wrapper_.wrap socket --server-name=(server-name_ or location.host)
-    connection_ = Connection socket --location=location --host=location.host-with-port
+    try:
+      if location.use-tls:
+        socket = tls-wrapper_.wrap socket --server-name=(server-name_ or location.host)
+      connection_ = Connection socket --location=location --host=location.host-with-port
+    finally:
+      if not connection_: catch: socket.close
     return false
 
   /**
