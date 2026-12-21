@@ -18,6 +18,63 @@ import .status-codes
 import .web-socket
 
 /**
+A TLS implementation for secure connections of a $Client.
+
+By default, a $Client uses the SDK's `tls` library. Give an implementation
+  of this interface to the client to use a different TLS implementation,
+  for example one written in Toit, which also works with firmware built
+  without the SDK's native TLS support.
+
+The TLS implementation is responsible for verifying the server's
+  certificate, and for resuming sessions if it supports that.
+*/
+interface TlsWrapper:
+  /**
+  Wraps the connected TCP $socket in a TLS client connection.
+
+  The $server-name is the name the server's certificate must be valid for.
+    It should also be sent in the server name indication (SNI) extension.
+
+  The returned socket may perform the TLS handshake lazily, on its first
+    read or write. On success it owns the underlying socket. If wrapping
+    throws, the client closes the underlying socket.
+  */
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket
+
+/**
+A $TlsWrapper that uses the SDK's `tls` library.
+
+This is the default TLS implementation of a $Client.
+*/
+class SdkTlsWrapper implements TlsWrapper:
+  certificate_/tls.Certificate?
+  root-certificates_/List
+
+  /**
+  Constructs a TLS implementation that uses the SDK's `tls` library.
+
+  The $certificate is for the rare case where the client authenticates itself.
+
+  When $root-certificates is nonempty, only those roots are used to verify
+    the server. Otherwise the installed roots are used.
+  */
+  constructor --certificate/tls.Certificate?=null --root-certificates/List=[]:
+    certificate_ = certificate
+    root-certificates_ = root-certificates
+
+  wrap socket/tcp.Socket --server-name/string -> tcp.Socket:
+    return tls.Socket.client socket
+        --server-name=server-name
+        --certificate=certificate_
+        --root-certificates=root-certificates_
+
+// Distinguish an omitted --tls from an explicitly configured SdkTlsWrapper.
+// Keep construction in the default argument so custom clients can omit SDK TLS.
+class DefaultTlsWrapper_ extends SdkTlsWrapper:
+  constructor --certificate/tls.Certificate?=null --root-certificates/List:
+    super --certificate=certificate --root-certificates=root-certificates
+
+/**
 HTTP Client.
 
 # Get
@@ -103,9 +160,8 @@ class Client:
 
   use-tls-by-default_ ::= false
   allow-insecure-redirects_/bool
-  certificate_/tls.Certificate? ::= null
   server-name_/string? ::= null
-  root-certificates_/List ::= []
+  tls-wrapper_/TlsWrapper
   connection_/Connection? := null
   security-store_/SecurityStore
   sensitive-headers_/List
@@ -123,6 +179,14 @@ class Client:
   The $root-certificates parameter is nowadays mostly unused, as the
     recommended way to provide root certificates is to `install` them
     instead.
+
+  Secure connections use the SDK's `tls` library ($SdkTlsWrapper), unless
+    a different $tls implementation is given. The $root-certificates
+    are only used by the default implementation, so they can't be combined
+    with a $tls implementation. Session state is only stored in the
+    $security-store for $SdkTlsWrapper. Other implementations manage
+    their own sessions. With `-O2`, a custom implementation lets the
+    compiler omit unused SDK TLS code.
 
   The client will default to an insecure HTTP connection, but this can be
     overridden by a redirect or a URI specifying a secure scheme. Therefore
@@ -162,12 +226,15 @@ class Client:
       --root-certificates/List=[]
       --security-store/SecurityStore=SecurityStoreInMemory
       --allow-insecure-redirects/bool=false
-      --sensitive-headers/List=[]:
+      --sensitive-headers/List=[]
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --root-certificates=root-certificates):
+    if tls is not DefaultTlsWrapper_ and not root-certificates.is-empty:
+      throw "INVALID_ARGUMENT"
     interface_ = network
+    tls-wrapper_ = tls
     security-store_ = security-store
     allow-insecure-redirects_ = allow-insecure-redirects
     sensitive-headers_ = sensitive-headers.copy
-    root-certificates_ = root-certificates
     add-finalizer this:: this.finalize_
 
   /**
@@ -185,6 +252,10 @@ class Client:
   The $allow-insecure-redirects option has the same meaning as in $constructor.
 
   The $sensitive-headers list has the same meaning as in $constructor.
+
+  The $tls option has the same meaning as in $constructor. A client
+    $certificate can't be combined with it; configure client
+    authentication in the $tls implementation instead.
   */
   constructor.tls .interface_
       --root-certificates/List=[]
@@ -192,14 +263,16 @@ class Client:
       --certificate/tls.Certificate?=null
       --security-store/SecurityStore=SecurityStoreInMemory
       --allow-insecure-redirects/bool=false
-      --sensitive-headers/List=[]:
+      --sensitive-headers/List=[]
+      --tls/TlsWrapper=(DefaultTlsWrapper_ --certificate=certificate --root-certificates=root-certificates):
+    if tls is not DefaultTlsWrapper_ and (certificate or not root-certificates.is-empty):
+      throw "INVALID_ARGUMENT"
+    tls-wrapper_ = tls
     security-store_ = security-store
     allow-insecure-redirects_ = allow-insecure-redirects
     sensitive-headers_ = sensitive-headers.copy
     use-tls-by-default_ = true
-    root-certificates_ = root-certificates
     server-name_ = server-name
-    certificate_ = certificate
     add-finalizer this:: this.finalize_
 
   /**
@@ -820,6 +893,7 @@ class Client:
     // We try to reuse an existing connection to a server, but a web server can
     // lose interest in a long-running connection at any time and close it, so
     // if it fails we need to reconnect.
+    sdk-tls := location.use-tls and tls-wrapper_ is SdkTlsWrapper
     success := false
     try:
       // Three attempts.  One with a reused connection, one with reused session
@@ -832,9 +906,9 @@ class Client:
             or ((not reused
                   or not retry-on-connection-close
                   or not is-close-exception_ it)
-                and it != "RESUME_FAILED")):
+                and (not sdk-tls or it != "RESUME_FAILED"))):
           sock := connection_.socket_
-          if sock is tls.Socket and not reused:
+          if sdk-tls and not reused and sock is tls.Socket:
             tls-socket := sock as tls.Socket
             use-stored-session-state_ tls-socket location
             tls-socket.handshake
@@ -846,10 +920,10 @@ class Client:
         connection_.close
         connection_ = null
         // Don't try again with session data if the connection attempt failed.
-        if not reused: security-store_.delete-session-data location.host location.port
+        if sdk-tls and not reused: security-store_.delete-session-data location.host location.port
     finally:
       if not success:
-        security-store_.delete-session-data location.host location.port
+        if sdk-tls: security-store_.delete-session-data location.host location.port
         if connection_:
           connection_.close
           connection_ = null
@@ -877,13 +951,12 @@ class Client:
         connection_.close
     connection_ = null
     socket/tcp.Socket := interface_.tcp-connect location.host location.port
-    if location.use-tls:
-      // Wrap the socket in TLS.
-      socket = tls.Socket.client socket
-        --server-name=server-name_ or location.host
-        --certificate=certificate_
-        --root-certificates=root-certificates_
-    connection_ = Connection socket --location=location --host=location.host-with-port
+    try:
+      if location.use-tls:
+        socket = tls-wrapper_.wrap socket --server-name=(server-name_ or location.host)
+      connection_ = Connection socket --location=location --host=location.host-with-port
+    finally:
+      if not connection_: catch: socket.close
     return false
 
   /**
