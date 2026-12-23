@@ -324,10 +324,12 @@ class WebSocket:
     // The WebSocket nonce is not very important and does not need to be
     // cryptographically random.
     nonce := base64.encode (ByteArray 16: random 0x100)
-    headers.add "Upgrade" "websocket"
-    headers.add "Sec-WebSocket-Key" nonce
-    headers.add "Sec-WebSocket-Version" "13"
-    headers.add "Connection" "Upgrade"
+    // After a redirect, the headers already have these entries. A request must not
+    // have more than one key.
+    headers.set "Upgrade" "websocket"
+    headers.set "Sec-WebSocket-Key" nonce
+    headers.set "Sec-WebSocket-Version" "13"
+    headers.set "Connection" "Upgrade"
     return nonce
 
   static check-client-upgrade-response_ response/Response nonce/string -> none:
