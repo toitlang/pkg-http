@@ -303,7 +303,12 @@ class ResponseWriter extends Object with io.OutMixin:
 
   write-headers status-code/int --message/string?=null:
     if body-writer_: throw "headers already written"
-    has-body := status-code != STATUS-NO-CONTENT and request_.method != "HEAD"
+    // These responses end after the headers. The client would take a body for
+    // the start of the next response.
+    has-body := status-code != STATUS-NO-CONTENT
+        and status-code != 304
+        and not is-information-status-code status-code
+        and request_.method != "HEAD"
     write-headers_
         status-code
         --message=message
@@ -324,7 +329,9 @@ class ResponseWriter extends Object with io.OutMixin:
     if body-writer_: return
     // Keep track of the content length, so we can report an error if not enough
     // data is written.
-    if content-length:
+    if not has-body:
+      content-length_ = null
+    else if content-length:
       content-length_ = content-length
     else if headers.contains "Content-Length":
       content-length_ = int.parse (headers.single "Content-Length")
@@ -334,6 +341,8 @@ class ResponseWriter extends Object with io.OutMixin:
         --is-client-request=false
         --content-length=content-length
         --has-body=has-body
+        // The length in a 304 response is the one of the resource.
+        --omit-length=(status-code == 304)
 
   /**
   Redirects the request to the given $location.
