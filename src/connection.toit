@@ -159,13 +159,17 @@ class Connection:
     no-delay-restored := false
     try:
       set-no-delay_ false
-      writer.write status
-      headers.write-to writer
+      // Every write to the socket is expensive. With TLS, each of them is encrypted
+      // and sent as a record of its own.
+      buffer := io.Buffer
+      buffer.write status
+      headers.write-to buffer
       if is-client-request and host_:
-        writer.write "Host: $host_\r\n"
+        buffer.write "Host: $host_\r\n"
       if needs-to-write-chunked-header:
-        writer.write "Transfer-Encoding: chunked\r\n"
-      writer.write "\r\n"
+        buffer.write "Transfer-Encoding: chunked\r\n"
+      buffer.write "\r\n"
+      writer.write buffer.backing-array 0 buffer.size
       headers-written = true
     finally:
       // The TCP_NODELAY setter can throw if the peer has gone away. The nested

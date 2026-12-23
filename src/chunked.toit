@@ -94,6 +94,9 @@ class ChunkedWriter extends ChunkedWriter_:
 
 class ChunkedWriter_ extends io.CloseableWriter:
   static CRLF_ ::= "\r\n"
+  // Chunks of up to this size are copied, so that they can be sent with a single
+  // write. Every write leads to a packet, and with TLS to a record, of its own.
+  static MAX-COPY-SIZE_ ::= 1024
 
   connection_/Connection? := null
   writer_/io.Writer
@@ -107,7 +110,15 @@ class ChunkedWriter_ extends io.CloseableWriter:
   try-write_ data/io.Data from/int to/int -> int:
     size := to - from
     if size == 0: return 0
-    write-header_ size
+    header := "$(%x size)\r\n"
+    if size <= MAX-COPY-SIZE_:
+      chunk := ByteArray header.size + size + 2
+      chunk.replace 0 header
+      data.write-to-byte-array chunk --at=header.size from to
+      chunk.replace (header.size + size) CRLF_
+      writer_.write chunk
+      return size
+    writer_.write header
     writer_.write data from to  // Always writes all data.
     // Once we've sent the data, the other side might conclude that
     // they have gotten everything they need, so we don't want to throw
@@ -121,12 +132,6 @@ class ChunkedWriter_ extends io.CloseableWriter:
     // is redundant, so we don't want to throw exceptions if the other side
     // closes the connection at this point.
     catch:
-      writer_.write "0"
-      writer_.write CRLF_
-      writer_.write CRLF_
+      writer_.write "0\r\n\r\n"
     connection_.writing-done_ this
     connection_ = null
-
-  write-header_ length/int:
-    writer_.write (length.to-string --radix=16)
-    writer_.write CRLF_

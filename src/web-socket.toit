@@ -387,6 +387,10 @@ class WebSocket:
 A writer for writing a single message on a WebSocket connection.
 */
 class WebSocketWriter extends io.CloseableWriter:
+  // Payloads of up to this size are copied, so that they can be sent together with
+  // their header.
+  static MAX-COPY-SIZE_ ::= 1024
+
   owner_ /WebSocket? := ?
   size_ /int?
   remaining-in-fragment_ /int := 0
@@ -394,6 +398,10 @@ class WebSocketWriter extends io.CloseableWriter:
   masking_ /bool
   mask_/ByteArray? := null
   mask-offset_/int := 0
+  // The header of the current fragment, if it hasn't been sent yet. It is sent
+  // together with the start of the payload, since every write leads to a packet,
+  // and with TLS to a record, of its own.
+  pending-header_/ByteArray? := null
   // Pings and pongs can be interleaved with the fragments in a message.
   pending-pings_ /List := []
 
@@ -442,20 +450,26 @@ class WebSocketWriter extends io.CloseableWriter:
       write-payload_ payload
 
   write-payload_ data/io.Data from/int=0 to/int=data.byte-size -> none:
-    if not masking_:
+    header := pending-header_ or #[]
+    pending-header_ = null
+    if not masking_ and to - from > MAX-COPY-SIZE_:
+      if not header.is-empty: owner_.write_ header
       owner_.write_ data from to
       return
     // Mask a copy, since the caller's data may be a string or reused after
-    // the write. The socket copies the data, so we can reuse the buffer.
-    scratch := ByteArray (min (to - from) 4096)
-    while from < to:
-      size := min (to - from) scratch.size
-      chunk := scratch[..size]
-      data.write-to-byte-array chunk --at=0 from (from + size)
-      mask-bytes_ chunk mask_ mask-offset_
-      owner_.write_ chunk
+    // the write. A small payload is copied to send it together with the header.
+    // The socket copies the data, so we can reuse the buffer.
+    scratch := ByteArray (min (header.size + to - from) 4096)
+    scratch.replace 0 header
+    at := header.size
+    while at > 0 or from < to:
+      size := min (to - from) (scratch.size - at)
+      data.write-to-byte-array scratch --at=at from (from + size)
+      if masking_: mask-bytes_ scratch[at..at + size] mask_ mask-offset_
+      owner_.write_ scratch 0 (at + size)
       from += size
       mask-offset_ += size
+      at = 0
 
   set-mask_ header/ByteArray -> none:
     if not masking_: return
@@ -493,7 +507,7 @@ class WebSocketWriter extends io.CloseableWriter:
       header[1] = remaining-in-fragment | masking-flag
 
     set-mask_ header
-    owner_.write_ header
+    pending-header_ = header
 
     return remaining-in-fragment
 
@@ -503,6 +517,8 @@ class WebSocketWriter extends io.CloseableWriter:
     try:
       if remaining-in-fragment_ != 0: throw "TOO_LITTLE_WRITTEN"
       if owner_:
+        // An empty message only consists of its header.
+        if pending-header_: write-payload_ #[]
         if size_ == null:
           // If size is null, we didn't know the size of the complete message ahead
           // of time, which means we didn't set the fin flag on the last packet.  Send
