@@ -38,6 +38,9 @@ Obtained from the $Client.web-socket or the $Server.web-socket methods.
 Currently does not implement ping and pong packets.
 */
 class WebSocket:
+  // The longest time we wait until we can send the close packet.
+  static CLOSE-TIMEOUT_ ::= Duration --s=2
+
   socket_ /tcp.Socket
   current-writer_ /WebSocketWriter? := null
   writer-semaphore_ := Semaphore --count=1
@@ -238,7 +241,9 @@ class WebSocket:
     // Temporary control-frame writers don't own the message semaphore.
     if current-writer_ != writer: return
     current-writer_ = null
-    writer-semaphore_.up
+    // Also when the task is canceled. Other tasks might wait for the semaphore.
+    critical-do --no-respect-deadline:
+      writer-semaphore_.up
 
   write_ data/io.Data from=0 to=data.byte-size -> none:
     success := false
@@ -289,7 +294,8 @@ class WebSocket:
   Call this if we are done transmitting messages, but we may have a different
     task still receiving messages on the connection.
   If we are in a suitable place in the protocol, sends a close packet first.
-    Otherwise, it will close abruptly, without sending the packet.
+    Otherwise, or if the peer doesn't read, it will close abruptly, without
+    sending the packet.
   Most peers will respond by closing the other direction.
   */
   close-write --status-code/int=STATUS-WEBSOCKET-NORMAL-CLOSURE:
@@ -298,27 +304,34 @@ class WebSocket:
     success := false
     try:
       if current-writer_ == null:
-        writer-semaphore_.down
-        try:
-          // If we are not in the middle of a message, we can send a close packet.
-          catch:  // Catch because the write end may already be closed.
-            writer := WebSocketWriter.private_ this 2 --masking=is-client_ --opcode=OPCODE-CLOSE_
-            payload := ByteArray 2
-            BIG-ENDIAN.put-uint16 payload 0 status-code
-            writer.write payload
-            writer.close
-        finally:
-          critical-do --no-respect-deadline:
-            writer-semaphore_.up
+        // If we are not in the middle of a message, we can send a close packet.
+        // Catch because the write end may already be closed, and because the peer
+        // might not read anymore. In that case, a ping can block us forever.
+        catch:
+          with-timeout CLOSE-TIMEOUT_: send-close-frame_ status-code
       // Another task may have fully closed while the close frame was sent.
       if not closed_:
-        catch --unwind=(: not closed_): socket_.out.close
+        catch --unwind=(: not closed_):
+          // A TLS socket has to send an alert, which can block, too.
+          with-timeout CLOSE-TIMEOUT_: socket_.out.close
       success = true
     finally:
       abort-writer_
       // A failed shutdown cannot leave the transport owned by nobody.
       if not success:
         catch: abort_
+
+  send-close-frame_ status-code/int -> none:
+    writer-semaphore_.down
+    try:
+      writer := WebSocketWriter.private_ this 2 --masking=is-client_ --opcode=OPCODE-CLOSE_
+      payload := ByteArray 2
+      BIG-ENDIAN.put-uint16 payload 0 status-code
+      writer.write payload
+      writer.close
+    finally:
+      critical-do --no-respect-deadline:
+        writer-semaphore_.up
 
   static add-client-upgrade-headers_ headers/Headers -> string:
     // The WebSocket nonce is not very important and does not need to be
