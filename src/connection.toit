@@ -119,12 +119,16 @@ class Connection:
 
   If both $content-length and a Content-Length header is given, they must
     match.
+
+  If $has-body is false, then a Content-Length of 0 is sent, unless this is a
+    connection upgrade or $omit-length is true.
   */
   send-headers -> io.CloseableWriter
       status/string headers/Headers
       --is-client-request/bool
       --content-length/int?
-      --has-body/bool:
+      --has-body/bool
+      --omit-length/bool=false:
     writer := socket_.out
     if current-writer_: throw "Previous request not completed"
     body-writer/io.CloseableWriter := ?
@@ -148,7 +152,7 @@ class Connection:
     else:
       // Return a writer that doesn't accept any data.
       body-writer = ContentLengthWriter_ this writer 0
-      if not headers.matches "Connection" "Upgrade":
+      if not omit-length and not headers.matches "Connection" "Upgrade":
         headers.set "Content-Length" "0"
 
     // Set this before doing blocking operations on the socket, so that we
