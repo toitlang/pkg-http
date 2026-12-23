@@ -44,6 +44,10 @@ class ChunkedReader_ extends io.Reader:
     return r
 
   read_ -> ByteArray?:
+    if not connection_: return null
+    return connection_.with-read-timeout_: read-chunk_
+
+  read-chunk_ -> ByteArray?:
     while true:
       if not connection_:
         return null

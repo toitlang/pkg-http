@@ -21,6 +21,8 @@ class Connection:
   current-writer_/io.CloseableWriter? := null
   current-reader_/io.Reader? := null
   write-closed_ := false
+  // The longest time a read of a message body may take. Null for no limit.
+  read-timeout_/Duration? := null
 
   // For testing.
   call-in-finalizer_/Lambda? := null
@@ -333,6 +335,13 @@ class Connection:
 
     return headers
 
+  // Calls the $block, which reads from the socket. Throws if it takes longer than
+  // the read-timeout.
+  with-read-timeout_ [block] -> any:
+    if not read-timeout_: return block.call
+    with-timeout read-timeout_: return block.call
+    unreachable
+
   reading-done_ reader/io.Reader:
     if current-reader_:
       if reader != current-reader_: throw "Read from reader that was already done"
@@ -371,7 +380,8 @@ class ContentLengthReader_ extends io.Reader:
     if read-from-wrapped_ >= content-size:
       connection_.reading-done_ this
       return null
-    data := reader_.read --max-size=(content-size - read-from-wrapped_)
+    data := connection_.with-read-timeout_:
+      reader_.read --max-size=(content-size - read-from-wrapped_)
     if not data:
       connection_.close
       throw io.Reader.UNEXPECTED-END-OF-READER
