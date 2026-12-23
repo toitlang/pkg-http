@@ -65,6 +65,12 @@ An HTTP server.
 class Server:
   static DEFAULT-READ-TIMEOUT/Duration ::= Duration --s=30
 
+  /**
+  The longest time the server waits for a request.
+
+  Also limits every read from the body of a request. If the client doesn't send
+    any data for this time, then the read throws $DEADLINE-EXCEEDED-ERROR.
+  */
   read-timeout/Duration
 
   logger_/log.Logger
@@ -209,7 +215,9 @@ class Server:
             detached := false
             e := catch --trace=(: not is-close-exception_ it and it != DEADLINE-EXCEEDED-ERROR):
               detached = run-connection_ connection handler logger
-            connection.close-write_
+            // Nobody reads from the connection anymore, even if the request
+            // wasn't fully read. Does nothing if the socket was detached.
+            connection.close
             close-logger := e ? logger.with-tag "reason" e : logger
             if detached:
               close-logger.debug "client socket detached"
@@ -245,6 +253,7 @@ class Server:
   // Returns true if the connection was detached, false if it was closed.
   run-connection_ connection/Connection handler/Lambda logger/log.Logger -> bool:
     if call-in-finalizer_: connection.call-in-finalizer_ = call-in-finalizer_
+    connection.read-timeout_ = read-timeout
     while not is-closed_:
       request/RequestIncoming? := null
       with-timeout read-timeout:
