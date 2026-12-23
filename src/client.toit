@@ -156,6 +156,9 @@ class Client:
   */
   static MAX-REDIRECTS /int ::= 20
 
+  // Setting up a new TLS connection takes about this long on an ESP32.
+  static DRAIN-TIMEOUT-MS_ /int ::= 1_000
+
   interface_/tcp.Interface
 
   use-tls-by-default_ ::= false
@@ -943,7 +946,12 @@ class Client:
   ensure-connection_ location/ParsedUri_ -> bool:
     if connection_ and connection_.is-open_:
       if location.can-reuse-connection connection_.location_:
-        connection_.drain_  // Remove any remnants of previous requests.
+        // Remove any remnants of previous requests. The server may have stopped
+        // sending, or may have closed the connection. In that case, or if there is
+        // a lot of data left, a new connection is better.
+        drain-error := catch:
+          with-timeout --ms=DRAIN-TIMEOUT-MS_: connection_.drain_
+        if drain-error: connection_.close
         // The 'drain' may have closed the connection. Check again.
         if connection_ and connection_.is-open_: return true
       else:
