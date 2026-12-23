@@ -25,6 +25,7 @@ OPCODE-CLOSE_        ::= 8
 OPCODE-PING_         ::= 9
 OPCODE-PONG_         ::= 10
 FIN-FLAG_            ::= 0x80
+CONTROL-FLAG_        ::= 0x08  // Set in the opcodes of all control frames.
 EIGHT-BYTE-SIZE_     ::= 127
 TWO-BYTE-SIZE_       ::= 126
 MAX-ONE-BYTE-SIZE_   ::= 125
@@ -117,7 +118,8 @@ class WebSocket:
       payload := #[]
       while packet := next-fragment.read:
         payload += packet
-      schedule-ping_ payload OPCODE-PONG_
+      // We can't answer anymore after close-write, but can still receive messages.
+      if not write-closed_: schedule-ping_ payload OPCODE-PONG_
       return null
     return next-fragment
 
@@ -128,23 +130,37 @@ class WebSocket:
     reader := socket_.in
     if not reader.try-ensure-buffered 1: return null
 
-    control-bits := reader.read-byte
-    masking-length-byte := reader.read-byte
+    // Don't consume anything before all of it is here. Otherwise, a timeout would
+    // leave the reader in the middle of the header, and the next call would take
+    // the rest for a new one.
+    control-bits := reader.peek-byte 0
+    masking-length-byte := reader.peek-byte 1
     masking := (masking-length-byte & MASKING-FLAG_) != 0
     len := masking-length-byte & 0x7f
-
-    if len == TWO-BYTE-SIZE_:
-      len = reader.big-endian.read-uint16 // BIG_ENDIAN.uint16 pending_ 2
-    else if len == EIGHT-BYTE-SIZE_:
-      len = reader.big-endian.read-int64  // BIG_ENDIAN.int64 pending_ 2
+    header-size := 2
+    if len == TWO-BYTE-SIZE_: header-size += 2
+    else if len == EIGHT-BYTE-SIZE_: header-size += 8
+    if masking: header-size += 4
+    is-control := control-bits & CONTROL-FLAG_ != 0
+    // Control frames are small, and can't be fragmented.
+    is-ok := not is-control or (len <= MAX-ONE-BYTE-SIZE_ and control-bits & FIN-FLAG_ != 0)
+    if is-ok:
+      // The payload of a control frame is handled together with its header.
+      reader.ensure-buffered header-size + (is-control ? len : 0)
+      reader.skip 2
+      if len == TWO-BYTE-SIZE_:
+        len = reader.big-endian.read-uint16
+      else if len == EIGHT-BYTE-SIZE_:
+        len = reader.big-endian.read-int64
+        is-ok = len >= 0
 
     masking-bytes := null
-    if masking:
+    if is-ok and masking:
       masking-bytes = reader.read-bytes 4
       if masking-bytes == #[0, 0, 0, 0]:
         masking-bytes = null
     result := FragmentReader_ this len control-bits --masking-bytes=masking-bytes
-    if not result.is-ok_:
+    if not is-ok or not result.is-ok_:
       close --status-code=STATUS-WEBSOCKET-PROTOCOL-ERROR
       throw "PROTOCOL_ERROR"
 
@@ -209,23 +225,27 @@ class WebSocket:
           writer-semaphore_.up
 
   /**
-  Send a ping with the given $payload, which is a string or a ByteArray.
+  Send a ping with the given $payload, which is a string or a ByteArray of at
+    most 125 bytes.
   Any pongs we get back are ignored.
   If we are in the middle of sending a long message that was started with
     $start-sending then the ping may be interleaved with the fragments of the
     long message.
   */
   ping payload -> none:
+    if payload.size > MAX-ONE-BYTE-SIZE_: throw "INVALID_ARGUMENT"
     schedule-ping_ payload OPCODE-PING_
 
   schedule-ping_ payload opcode/int -> none:
     if write-closed_: throw "ALREADY_CLOSED"
     if current-writer_:
-      current-writer_.pending-pings_.add [opcode, payload]
+      current-writer_.add-ping_ opcode payload
     else:
       writer-semaphore_.down
       try:
-        if write-closed_: throw "ALREADY_CLOSED"
+        if write-closed_:
+          if opcode == OPCODE-PONG_: return
+          throw "ALREADY_CLOSED"
         // Send immediately.
         writer := WebSocketWriter.private_ this payload.size --masking=is-client_ --opcode=opcode
         writer.write payload
@@ -430,6 +450,13 @@ class WebSocketWriter extends io.CloseableWriter:
     if remaining-in-fragment_ == 0: write-any-ping_
 
     return total-size
+
+  add-ping_ opcode/int payload -> none:
+    // It is enough to answer the last ping. The peer could otherwise fill the
+    // memory while we are in the middle of a message.
+    if opcode == OPCODE-PONG_:
+      pending-pings_ = pending-pings_.filter: it[0] != OPCODE-PONG_
+    pending-pings_.add [opcode, payload]
 
   write-any-ping_ -> none:
     while owner_ and pending-pings_.size != 0:
