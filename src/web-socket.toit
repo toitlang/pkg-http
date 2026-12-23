@@ -70,20 +70,11 @@ class WebSocket:
   receive --force-byte-array=false -> any?:
     reader := start-receiving
     if reader == null: return null
-    list := []
-    while chunk := reader.read:
-      list.add chunk
-    text := reader.is-text and not force-byte-array
-    if list.size == 0: return text ? "" : #[]
-    if list.size == 1: return text ? list[0].to-string : list[0]
-    size := list.reduce --initial=0: | sz byte-array | sz + byte-array.size
-    result := ByteArray size
-    position := 0
-    list.do:
-      result.replace position it
-      position += it.size
-    list = []  // Free up some memory before the big to_string.
-    return text ? result.to-string : result
+    // Knows the size of the message, if it isn't fragmented, and then doesn't need
+    // twice the memory.
+    message := reader.read-all
+    if reader.is-text and not force-byte-array: return message.to-string
+    return message
 
   /**
   Returns a reader for the next message sent to us on the WebSocket.
@@ -535,6 +526,10 @@ class WebSocketReader extends io.Reader:
   size /int?
 
   constructor.private_ .owner_ .fragment-reader_ .is-text .size:
+
+  /** See $super. */
+  content-size -> int?:
+    return size
 
   /**
   Returns a byte array, or null if the message has been fully read.
