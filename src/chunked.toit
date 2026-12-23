@@ -24,6 +24,9 @@ This is an adapter that converts a chunked stream (RFC 2616) to a stream of
   and acts like an $io.Reader.
 */
 class ChunkedReader_ extends io.Reader:
+  // The maximum size of the line with the length of a chunk.
+  static MAX-CHUNK-LINE-SIZE_ ::= 1024
+
   connection_/Connection? := null
   reader_/io.Reader? := ?
   left-in-chunk_ := 0 // How much more raw data we are waiting for before the next size line.
@@ -56,7 +59,7 @@ class ChunkedReader_ extends io.Reader:
           expect_ '\n'
         return result
 
-      raw-length := reader_.read-bytes-up-to '\r'
+      raw-length := read-line_ --end=(reader_.processed + MAX-CHUNK-LINE-SIZE_)
       expect_ '\n'
 
       length := raw-length.to-string
@@ -72,12 +75,19 @@ class ChunkedReader_ extends io.Reader:
       if left-in-chunk_ == 0:
         // Consume optional trailers through the empty line. Trailers don't
         // change the framing or the headers already exposed to the caller.
+        end := reader_.processed + Connection.MAX-HEADER-SIZE
         while true:
-          trailer := reader_.read-bytes-up-to '\r'
+          trailer := read-line_ --end=end
           expect_ '\n'
           if trailer.is-empty: break
         connection_.reading-done_ this
         connection_ = null
+
+  // Reads up to the next '\r', and skips it.
+  read-line_ --end/int -> ByteArray:
+    line := reader_.read-bytes (Connection.find-delimiter_ reader_ '\r' --end=end)
+    reader_.skip 1
+    return line
 
   expect_ byte/int:
     b := reader_.peek-byte 0

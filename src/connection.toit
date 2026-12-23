@@ -14,6 +14,19 @@ import .response
 import .status-codes
 
 class Connection:
+  /**
+  The maximum size of the first line and the headers of a message.
+
+  Without a limit, a peer could fill the memory of the device.
+  */
+  static MAX-HEADER-SIZE ::= 16 * 1024
+  /**
+  The maximum number of headers of a message.
+
+  A short header needs several times its size in memory.
+  */
+  static MAX-HEADER-COUNT ::= 100
+
   socket_/tcp.Socket? := null
   host_/string?
   location_/ParsedUri_? := null
@@ -203,16 +216,13 @@ class Connection:
     if not reader.try-ensure-buffered 1:
       if write-closed_: close
       return null
-    index-of-first-space := reader.index-of ' ' --throw-if-absent
-    method := reader.read-string (index-of-first-space)
-    reader.skip 1
-    path := reader.read-string (reader.index-of ' ' --throw-if-absent)
-    reader.skip 1
-    version := reader.read-string (reader.index-of '\r' --throw-if-absent)
-    reader.skip 1
+    end := reader.processed + MAX-HEADER-SIZE
+    method := read-header-part_ ' ' --end=end
+    path := read-header-part_ ' ' --end=end
+    version := read-header-part_ '\r' --end=end
     if reader.read-byte != '\n': throw "FORMAT_ERROR"
 
-    headers := read-headers_
+    headers := read-headers_ --end=end
     content-length := read-content-length_ headers
     current-reader_ = body-reader_ headers --request=true content-length
 
@@ -233,15 +243,13 @@ class Connection:
     success := false
     try:
       while true:
-        version := reader.read-string (reader.index-of ' ' --throw-if-absent)
-        reader.skip 1
-        status-code := int.parse (reader.read-string (reader.index-of ' ' --throw-if-absent))
-        reader.skip 1
-        status-message := reader.read-string (reader.index-of '\r' --throw-if-absent)
-        reader.skip 1
+        end := reader.processed + MAX-HEADER-SIZE
+        version := read-header-part_ ' ' --end=end
+        status-code := int.parse (read-header-part_ ' ' --end=end)
+        status-message := read-header-part_ '\r' --end=end
         if reader.read-byte != '\n': throw "FORMAT_ERROR"
 
-        headers = read-headers_
+        headers = read-headers_ --end=end
         if is-information-status-code status-code and status-code != STATUS-SWITCHING-PROTOCOLS:
           continue
         content-length := read-content-length_ headers
@@ -308,22 +316,39 @@ class Connection:
   is-whitespace_ char:
     return char == ' ' or char == '\t'
 
-  read-headers_:
+  // Reads up to the $delimiter, and skips it. Throws if there is no delimiter
+  // before the reader has processed $end bytes.
+  read-header-part_ delimiter/int --end/int -> string:
+    reader := socket_.in
+    size := find-delimiter_ reader delimiter --end=end
+    result := reader.read-string size
+    reader.skip 1
+    return result
+
+  static find-delimiter_ reader/io.Reader delimiter/int --end/int -> int:
+    max-size := end - reader.processed
+    index := reader.index-of delimiter --to=max-size
+    if index >= 0: return index
+    // Tell a message that is too large from a closed connection.
+    if max-size <= 0 or reader.is-buffered max-size: throw "HEADER_TOO_LARGE"
+    throw io.Reader.UNEXPECTED-END-OF-READER
+
+  read-headers_ --end/int:
     reader := socket_.in
     headers := Headers
+    count := 0
 
     while (reader.peek-byte 0) != '\r':
       if is-whitespace_ (reader.peek-byte 0):
         // Line folded headers are deprecated in RFC 7230 and we don't support
         // them.
         throw "FOLDED_HEADER"
-      key := reader.read-string (reader.index-of ':')
-      reader.skip 1
+      if count++ == MAX-HEADER-COUNT: throw "TOO_MANY_HEADERS"
+      key := read-header-part_ ':' --end=end
 
       while is-whitespace_ (reader.peek-byte 0): reader.skip 1
 
-      value := reader.read-string (reader.index-of '\r')
-      reader.skip 1
+      value := read-header-part_ '\r' --end=end
       if reader.read-byte != '\n': throw "FORMAT_ERROR"
 
       headers.add key value
