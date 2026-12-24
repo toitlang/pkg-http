@@ -74,7 +74,7 @@ class Server:
   signal_/monitor.Signal ::= monitor.Signal
   max-tasks_/int
   task-count_/int := 0
-  handling-count_/int := 0
+  handling-tasks_/List ::= []  // The tasks that are running a handler.
   is-closed_/bool := false
 
   // The server socket if it was created by the server and needs
@@ -116,7 +116,8 @@ class Server:
   Closes the server.
 
   If the server is in the process of handling requests, it will
-    finish the requests before returning from this method.
+    finish the requests before returning from this method. If this method is
+    called by a handler, it only waits for the other requests.
   */
   close -> none:
     if is-closed_: return
@@ -124,8 +125,9 @@ class Server:
     // still handle existing connections.
     is-closed_ = true
     try:
-      // Wait until all tasks are done.
-      signal_.wait: handling-count_ == 0
+      // Wait until all tasks are done, except for the current one.
+      own := (handling-tasks_.contains Task.current) ? 1 : 0
+      signal_.wait: handling-tasks_.size == own
     finally:
       close-server-socket_
 
@@ -281,11 +283,11 @@ class Server:
         writer.write-headers STATUS-METHOD-NOT-ALLOWED --message="HEAD not implemented"
       else:
         catch --trace --unwind=unwind-block:
-          handling-count_++
+          handling-tasks_.add Task.current
           try:
             handler.call request writer  // Calls the block passed to listen.
           finally:
-            handling-count_--
+            handling-tasks_.remove Task.current
             raise-signal_
       if writer.detached_: return true
       if request.body.read:

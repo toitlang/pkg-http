@@ -1,0 +1,52 @@
+// Copyright (C) 2026 Toit contributors.
+// Use of this source code is governed by a Zero-Clause BSD license that can
+// be found in the tests/TESTS_LICENSE file.
+
+import expect show *
+import http
+import monitor
+import net
+
+/** Tests that a handler can close its server. */
+main:
+  with-timeout --ms=20_000:
+    test --max-tasks=1
+    test --max-tasks=3
+
+test --max-tasks/int:
+  network := net.open
+  server := http.Server --max-tasks=max-tasks
+  tcp-socket := network.tcp-listen 0
+  port := tcp-socket.local-address.port
+  listen-done := monitor.Latch
+  slow-started := monitor.Latch
+  slow-done := false
+  task::
+    server.listen tcp-socket:: | request/http.RequestIncoming writer/http.ResponseWriter |
+      if request.path == "/slow":
+        slow-started.set true
+        sleep --ms=200
+        slow-done = true
+      else:
+        server.close
+        // The other requests are finished.
+        if max-tasks > 1: expect slow-done
+      writer.out.write "done"
+      writer.close
+    listen-done.set true
+
+  if max-tasks > 1:
+    task::
+      client := http.Client network
+      expect-equals "done" (client.get --uri="http://localhost:$port/slow").body.read-all.to-string
+      client.close
+    slow-started.get
+
+  client := http.Client network
+  expect-equals "done" (client.get --uri="http://localhost:$port/close").body.read-all.to-string
+  client.close
+  expect server.is-closed
+  // On the host, 'accept' only returns when the socket is closed.
+  tcp-socket.close
+  listen-done.get
+  network.close
