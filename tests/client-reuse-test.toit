@@ -51,6 +51,7 @@ start-server network/net.Client handler/Lambda -> int:
     index := 0
     while true:
       socket := server-socket.accept
+      if not socket: continue  // Released SDKs return null now and then.
       i := index++
       task --background:: catch: handler.call socket i
   return server-socket.local-address.port
