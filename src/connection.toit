@@ -250,12 +250,31 @@ class Connection:
             : (body-reader_ headers --request=false --status-code=status-code content-length)
 
         body-reader := current-reader_ or ContentLengthReader_ this reader 0
+        // The server closes the connection after this response, so we can't send
+        // another request. Free the resources as soon as the body has been read.
+        if status-code != STATUS-SWITCHING-PROTOCOLS and is-last-message_ version headers:
+          if current-reader_: write-closed_ = true
+          else: close
         success = true
         return Response this version status-code status-message headers body-reader
 
     finally:
       if not success:
         close
+
+  // Whether the sender of a message with the given $version and $headers wants the
+  // connection to be closed after this exchange.
+  static is-last-message_ version/string headers/Headers -> bool:
+    // Before HTTP/1.1, connections were only kept open on request.
+    is-last := version == "HTTP/1.0"
+    values := headers.get "Connection"
+    if values:
+      values.do: | value/string |
+        (value.split ",").do: | token/string |
+          option := token.trim.to-ascii-lower
+          if option == "close": return true
+          if option == "keep-alive": is-last = false
+    return is-last
 
   read-content-length_ headers/Headers -> int?:
     values := headers.get "Content-Length"
