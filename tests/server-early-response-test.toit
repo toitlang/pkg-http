@@ -22,6 +22,7 @@ main:
   with-timeout --ms=60_000:
     test-early-response network
     test-endless-request network
+    test-invalid-chunk network
   network.close
 
 test-early-response network/net.Client:
@@ -88,5 +89,27 @@ test-endless-request network/net.Client:
   client.close
   sender.cancel
   endless.close
+  server-task.cancel
+  server-socket.close
+
+// After an invalid chunk, the rest of the body must not be mistaken for a new
+// request.
+test-invalid-chunk network/net.Client:
+  server-socket := network.tcp-listen 0
+  server := http.Server --logger=LOGGER
+  handled := 0
+  server-task := task --background::
+    server.listen server-socket:: | request/http.RequestIncoming writer/http.ResponseWriter |
+      handled++
+      writer.out.write "read $request.body.read-all.size"
+
+  socket := network.tcp-connect "localhost" server-socket.local-address.port
+  socket.out.write "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nXX\r\n0\r\n\r\n"
+  socket.out.write "GET / HTTP/1.1\r\n\r\n"
+  expect-equals "HTTP/1.1 500 Internal Server error - PROTOCOL_ERROR" socket.in.read-line
+  // The server closes the connection.
+  socket.in.drain
+  expect-equals 1 handled
+  socket.close
   server-task.cancel
   server-socket.close

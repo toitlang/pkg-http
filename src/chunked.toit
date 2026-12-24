@@ -26,7 +26,9 @@ This is an adapter that converts a chunked stream (RFC 2616) to a stream of
 class ChunkedReader_ extends io.Reader:
   connection_/Connection? := null
   reader_/io.Reader? := ?
-  left-in-chunk_ := 0 // How much more raw data we are waiting for before the next size line.
+  // How much more raw data we are waiting for before the next size line.
+  // Negative if the format was invalid. We then don't know where the body ends.
+  left-in-chunk_ := 0
 
   constructor .connection_ .reader_:
 
@@ -51,6 +53,7 @@ class ChunkedReader_ extends io.Reader:
     while true:
       if not connection_:
         return null
+      if left-in-chunk_ < 0: protocol-error_
       if left-in-chunk_ > 0:
         result := reader_.read --max-size=left-in-chunk_
         if not result: throw io.Reader.UNEXPECTED-END-OF-READER
@@ -66,11 +69,11 @@ class ChunkedReader_ extends io.Reader:
       length := raw-length.to-string
       extension := length.index-of ";"
       if extension >= 0: length = length[..extension].trim
-      if length.is-empty: throw "PROTOCOL_ERROR"
+      if length.is-empty: protocol-error_
       length.do:
         if not '0' <= it <= '9' and not 'a' <= it <= 'f' and not 'A' <= it <= 'F':
-          throw "PROTOCOL_ERROR"
-      left-in-chunk_ = int.parse length --radix=16
+          protocol-error_
+      left-in-chunk_ = int.parse length --radix=16 --if-error=: protocol-error_
 
       // End is indicated by a zero hex length.
       if left-in-chunk_ == 0:
@@ -85,8 +88,14 @@ class ChunkedReader_ extends io.Reader:
 
   expect_ byte/int:
     b := reader_.peek-byte 0
-    if b != byte: throw "PROTOCOL_ERROR"
+    if b != byte: protocol-error_
     reader_.skip 1
+
+  // Makes sure that all following reads throw as well. Otherwise, the rest of
+  // the body could be mistaken for the next request.
+  protocol-error_ -> none:
+    left-in-chunk_ = -1
+    throw "PROTOCOL_ERROR"
 
 /**
 Deprecated for public use. Use the type $io.CloseableWriter instead.
