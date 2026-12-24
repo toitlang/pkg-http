@@ -123,11 +123,16 @@ class Server:
     // Mark this server as closed. We won't accept any new connections anymore, but
     // still handle existing connections.
     is-closed_ = true
-    // Wait until all tasks are done.
-    signal_.wait: handling-count_ == 0
-    if server-socket_:
-      server-socket_.close
-      server-socket_ = null
+    try:
+      // Wait until all tasks are done.
+      signal_.wait: handling-count_ == 0
+    finally:
+      close-server-socket_
+
+  close-server-socket_ -> none:
+    socket := server-socket_
+    server-socket_ = null
+    if socket: socket.close
 
   /** Whether this server has been closed. */
   is-closed -> bool:
@@ -142,7 +147,11 @@ class Server:
   */
   listen network/tcp.Interface port/int handler/Lambda -> none:
     server-socket_ = network.tcp-listen port
-    listen server-socket_ handler
+    try:
+      listen server-socket_ handler
+    finally:
+      // Without this, the port would stay in use after an error or a cancelation.
+      close-server-socket_
 
   /**
   Sets up an HTTP server on the given TCP server socket.
@@ -217,7 +226,7 @@ class Server:
               close-logger.debug "connection ended"
           finally:
             task-count_--
-            signal_.raise
+            raise-signal_
         // End of code that can be run in the current task or in a child task.
 
         // The closure releases the reserved task, so we must not do it here.
@@ -234,7 +243,12 @@ class Server:
         // the `handle-connection-closure` function.
         if must-release-reserved-task:
           task-count_--
-          signal_.raise
+          raise-signal_
+
+  // Wakes the tasks that wait for a change of the counts, even if the current task
+  // is canceled.
+  raise-signal_ -> none:
+    critical-do --no-respect-deadline: signal_.raise
 
   web-socket request/RequestIncoming response-writer/ResponseWriter -> WebSocket?:
     nonce := WebSocket.check-server-upgrade-request_ request response-writer
@@ -272,7 +286,7 @@ class Server:
             handler.call request writer  // Calls the block passed to listen.
           finally:
             handling-count_--
-            signal_.raise
+            raise-signal_
       if writer.detached_: return true
       if request.body.read:
         // The request (eg. a POST request) was not fully read - should have
