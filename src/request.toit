@@ -53,10 +53,19 @@ class RequestOutgoing extends Request:
         --is-client-request=true
         --content-length=content-length
         --has-body=has-body
-    if body:
-      while data := body.read:
-        body-writer.write data
-    body-writer.close
+    success := false
+    try:
+      if body:
+        while data := body.read:
+          body-writer.write data
+        if body-writer is ContentLengthWriter_ and not (body-writer as ContentLengthWriter_).is-done:
+          throw "TOO_LITTLE_WRITTEN"
+      body-writer.close
+      success = true
+    finally:
+      // The peer still waits for the rest of the body, so the connection can't be
+      // used for anything else.
+      if not success: connection_.close
     return connection_.read-response --request-method=method
 
   drain: body.drain

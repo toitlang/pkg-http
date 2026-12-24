@@ -67,16 +67,20 @@ class Connection:
   drain -> none:
     drain_
 
+  // Finishes the previous exchange, so that the connection can be reused.
+  // Closes the connection if that isn't possible.
   drain_ -> none:
-    if write-closed_:
-      current-reader_ = null
+    // If a request body wasn't completed, then the peer would take the next
+    // request for the rest of the body. Completing the body would make the peer
+    // accept a truncated one.
+    // A body of unknown length only ends when the peer closes the connection, so
+    // there is nothing to gain from waiting for it.
+    if write-closed_ or current-writer_ or current-reader_ is UnknownContentLengthReader_:
       close
+      return
     if current-reader_:
       current-reader_.drain
       current-reader_ = null
-    if current-writer_:
-      current-writer_.close
-      current-writer_ = null
 
   /**
   Indicates to the other side that we won't be writing any more on this
