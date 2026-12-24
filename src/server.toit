@@ -76,6 +76,7 @@ class Server:
   task-count_/int := 0
   handling-tasks_/List ::= []  // The tasks that are running a handler.
   is-closed_/bool := false
+  closing-task_/Task? := null  // The task of the handler that closes the server.
 
   // The server socket if it was created by the server and needs
   // be closed when the server is closed.
@@ -117,17 +118,19 @@ class Server:
 
   If the server is in the process of handling requests, it will
     finish the requests before returning from this method. If this method is
-    called by a handler, it only waits for the other requests.
+    called by a handler, it only waits for the other requests. In that case
+    $(listen network port handler) returns when that handler is done.
   */
   close -> none:
     if is-closed_: return
     // Mark this server as closed. We won't accept any new connections anymore, but
     // still handle existing connections.
     is-closed_ = true
+    is-handler := handling-tasks_.contains Task.current
+    if is-handler: closing-task_ = Task.current
     try:
       // Wait until all tasks are done, except for the current one.
-      own := (handling-tasks_.contains Task.current) ? 1 : 0
-      signal_.wait: handling-tasks_.size == own
+      signal_.wait: handling-tasks_.size == (is-handler ? 1 : 0)
     finally:
       close-server-socket_
 
@@ -227,6 +230,7 @@ class Server:
             else:
               close-logger.debug "connection ended"
           finally:
+            if closing-task_ == Task.current: closing-task_ = null
             task-count_--
             raise-signal_
         // End of code that can be run in the current task or in a child task.
@@ -246,6 +250,9 @@ class Server:
         if must-release-reserved-task:
           task-count_--
           raise-signal_
+    // If a handler closed the server, let it finish its response. The program might
+    // end when this method returns.
+    signal_.wait: not closing-task_
 
   // Wakes the tasks that wait for a change of the counts, even if the current task
   // is canceled.

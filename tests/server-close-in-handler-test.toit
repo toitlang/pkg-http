@@ -21,6 +21,7 @@ test --max-tasks/int:
   listen-done := monitor.Latch
   slow-started := monitor.Latch
   slow-done := false
+  close-done := false
   task::
     server.listen tcp-socket:: | request/http.RequestIncoming writer/http.ResponseWriter |
       if request.path == "/slow":
@@ -29,10 +30,16 @@ test --max-tasks/int:
         slow-done = true
       else:
         server.close
+        tcp-socket.close  // On the host, 'accept' only returns when the socket is closed.
         // The other requests are finished.
         if max-tasks > 1: expect slow-done
+        // Give 'listen' the chance to return too early.
+        sleep --ms=100
+        close-done = true
       writer.out.write "done"
       writer.close
+    // The program can end now, so the response must be complete.
+    expect close-done
     listen-done.set true
 
   if max-tasks > 1:
@@ -46,7 +53,5 @@ test --max-tasks/int:
   expect-equals "done" (client.get --uri="http://localhost:$port/close").body.read-all.to-string
   client.close
   expect server.is-closed
-  // On the host, 'accept' only returns when the socket is closed.
-  tcp-socket.close
   listen-done.get
   network.close
