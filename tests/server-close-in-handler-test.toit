@@ -6,9 +6,16 @@ import expect show *
 import http
 import monitor
 import net
+import system
 
 /** Tests that a handler can close its server. */
 main:
+  // On Windows, SDKs before v2.0.0-alpha.199 can discard data that wasn't sent yet when
+  // a connection is closed. The client then doesn't get the complete response.
+  if system.platform == system.PLATFORM-WINDOWS and
+      system.vm-sdk-version.starts-with "v2.0.0-alpha.1":
+    return
+
   with-timeout --ms=20_000:
     test --max-tasks=1
     test --max-tasks=3
