@@ -33,18 +33,17 @@ free-port network/net.Client -> int:
 // Listens on the port. The system might need a moment to release it.
 listen-on network/net.Client port/int -> tcp.ServerSocket:
   while true:
-    catch --unwind=(: it != "Address already in use"):
-      return network.tcp-listen port
+    catch: return network.tcp-listen port  // The error depends on the platform.
     sleep --ms=10
 
 expect-free network/net.Client port/int:
   with-timeout --ms=1_000: (listen-on network port).close
 
-// Connects to the server as soon as it listens.
+// Connects to the server as soon as it listens. Until then the error depends on the
+// platform, and on whether the previous socket is already closed.
 connect network/net.Client port/int -> tcp.Socket:
   while true:
-    catch --unwind=(: it != "Connection refused"):
-      return network.tcp-connect "localhost" port
+    catch: return network.tcp-connect "localhost" port
     sleep --ms=10
 
 /**
