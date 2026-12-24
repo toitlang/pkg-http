@@ -36,7 +36,9 @@ check-client network/net.Client version/string header/string body/string --reuse
   connections := 0
   server := task --background::
     while true:
-      socket := server-socket.accept as tcp.Socket
+      accepted := server-socket.accept
+      if not accepted: continue  // Released SDKs return null now and then.
+      socket := accepted as tcp.Socket
       connections++
       task --background::
         catch:
