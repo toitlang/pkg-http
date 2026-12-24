@@ -74,9 +74,14 @@ test:
       error := catch:
         with-timeout --ms=2_000:
           response := client.get --host="localhost" --port=socket.local-address.port --path=path
-          body := response.body.read-all.to-string
           if response.status-code != entry[1]: failures.add "$path: status $response.status-code"
-          if entry[2] and body != entry[2]: failures.add "$path: body '$body'"
+          if entry[2]:
+            body := response.body.read-all.to-string
+            if body != entry[2]: failures.add "$path: body '$body'"
+          else:
+            // The server closes the connection after some errors. On Windows, older SDKs
+            // then lose the end of the response.
+            catch: response.body.drain
           if entry[1] != 500: expect-equals "yes" (response.headers.single "X-Test")
       if error: failures.add "$path: $error"
   expect failures.is-empty --message="$failures"
