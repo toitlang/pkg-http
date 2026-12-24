@@ -293,9 +293,20 @@ class ResponseWriter extends Object with io.OutMixin:
   body-writer_/io.CloseableWriter? := null
   content-length_/int? := null
   detached_/bool := false
+  out_/ResponseOut_? := null
 
   constructor .connection_ .request_ .logger_:
     headers_ = Headers
+
+  out -> io.Writer:
+    result := out_
+    if not result:
+      result = ResponseOut_ this
+      out_ = result
+    return result
+
+  mark-writer-closed_ -> none:
+    if out_: out_.mark-closed_
 
   headers -> Headers:
     if body-writer_: throw "headers already written"
@@ -376,6 +387,10 @@ class ResponseWriter extends Object with io.OutMixin:
 
   This method is automatically called after the block if the
     user's router did not call it.
+
+  If nothing was written, and neither $write-headers nor $redirect was called, then
+    the client gets an internal server error (500). To send an empty response, write
+    empty data, or set the "Content-Length" header to 0.
   */
   close -> none:
     mark-writer-closed_
@@ -392,6 +407,9 @@ class ResponseWriter extends Object with io.OutMixin:
         // Will hard close the connection.
         close-on-exception_ "Not enough data produced by server"
         return
+    else if (headers_.single "Content-Length") == "0":
+      // The empty body is intended, for example because the server sends an empty file.
+      write-headers_ STATUS-OK --message=null --content-length=null --has-body=false
     else:
       // Nothing was written, yet we are already closing.  This indicates
       // We return a 500 error code and log the issue.  We don't need to close
@@ -409,3 +427,18 @@ class ResponseWriter extends Object with io.OutMixin:
     connection_ = null
     mark-writer-closed_
     return socket
+
+class ResponseOut_ extends io.Writer:
+  response-writer_/ResponseWriter
+
+  constructor .response-writer_:
+
+  try-write_ data/io.Data from/int to/int -> int:
+    return response-writer_.try-write_ data from to
+
+  write-from reader/io.Reader --flush/bool=false -> none:
+    super reader --flush=flush
+    // The reader might not have had any data, for example for an empty file. Make sure
+    // that the headers are sent, so that the empty response isn't taken for a mistake
+    // of the handler.
+    if processed == 0: write #[]
