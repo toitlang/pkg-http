@@ -283,13 +283,12 @@ class Server:
             handling-count_--
             signal_.raise
       if writer.detached_: return true
-      if request.body.read:
-        // The request (eg. a POST request) was not fully read - should have
-        // been closed and return null from read.
-        closed := writer.close-on-exception_ "Internal Server error - request not fully read"
-        assert: closed
-        throw "request not fully read: $request.path"
       writer.close
+      if not connection.is-open_: return false
+      // Skip what the handler didn't read of the request. If we just closed the
+      // connection, then a client that is still sending would get a connection
+      // reset instead of the response.
+      with-timeout read-timeout: request.body.drain
     return false
 
 class ResponseWriter extends Object with io.OutMixin:
