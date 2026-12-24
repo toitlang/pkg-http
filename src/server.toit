@@ -74,8 +74,9 @@ class Server:
   signal_/monitor.Signal ::= monitor.Signal
   max-tasks_/int
   task-count_/int := 0
-  handling-count_/int := 0
+  handling-tasks_/List ::= []  // The tasks that are running a handler.
   is-closed_/bool := false
+  closing-task_/Task? := null  // The task of the handler that closes the server.
 
   // The server socket if it was created by the server and needs
   // be closed when the server is closed.
@@ -116,18 +117,27 @@ class Server:
   Closes the server.
 
   If the server is in the process of handling requests, it will
-    finish the requests before returning from this method.
+    finish the requests before returning from this method. If this method is
+    called by a handler, it only waits for the other requests. In that case
+    $(listen network port handler) returns when that handler is done.
   */
   close -> none:
     if is-closed_: return
     // Mark this server as closed. We won't accept any new connections anymore, but
     // still handle existing connections.
     is-closed_ = true
-    // Wait until all tasks are done.
-    signal_.wait: handling-count_ == 0
-    if server-socket_:
-      server-socket_.close
-      server-socket_ = null
+    is-handler := handling-tasks_.contains Task.current
+    if is-handler: closing-task_ = Task.current
+    try:
+      // Wait until all tasks are done, except for the current one.
+      signal_.wait: handling-tasks_.size == (is-handler ? 1 : 0)
+    finally:
+      close-server-socket_
+
+  close-server-socket_ -> none:
+    socket := server-socket_
+    server-socket_ = null
+    if socket: socket.close
 
   /** Whether this server has been closed. */
   is-closed -> bool:
@@ -142,7 +152,11 @@ class Server:
   */
   listen network/tcp.Interface port/int handler/Lambda -> none:
     server-socket_ = network.tcp-listen port
-    listen server-socket_ handler
+    try:
+      listen server-socket_ handler
+    finally:
+      // Without this, the port would stay in use after an error or a cancelation.
+      close-server-socket_
 
   /**
   Sets up an HTTP server on the given TCP server socket.
@@ -216,8 +230,9 @@ class Server:
             else:
               close-logger.debug "connection ended"
           finally:
+            if closing-task_ == Task.current: closing-task_ = null
             task-count_--
-            signal_.raise
+            raise-signal_
         // End of code that can be run in the current task or in a child task.
 
         // The closure releases the reserved task, so we must not do it here.
@@ -234,7 +249,15 @@ class Server:
         // the `handle-connection-closure` function.
         if must-release-reserved-task:
           task-count_--
-          signal_.raise
+          raise-signal_
+    // If a handler closed the server, let it finish its response. The program might
+    // end when this method returns.
+    signal_.wait: not closing-task_
+
+  // Wakes the tasks that wait for a change of the counts, even if the current task
+  // is canceled.
+  raise-signal_ -> none:
+    critical-do --no-respect-deadline: signal_.raise
 
   web-socket request/RequestIncoming response-writer/ResponseWriter -> WebSocket?:
     nonce := WebSocket.check-server-upgrade-request_ request response-writer
@@ -267,12 +290,12 @@ class Server:
         writer.write-headers STATUS-METHOD-NOT-ALLOWED --message="HEAD not implemented"
       else:
         catch --trace --unwind=unwind-block:
-          handling-count_++
+          handling-tasks_.add Task.current
           try:
             handler.call request writer  // Calls the block passed to listen.
           finally:
-            handling-count_--
-            signal_.raise
+            handling-tasks_.remove Task.current
+            raise-signal_
       if writer.detached_: return true
       if request.body.read:
         // The request (eg. a POST request) was not fully read - should have

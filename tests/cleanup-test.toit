@@ -228,7 +228,7 @@ test-detached-handler:
       throw "synthetic handler error"
     ) log.default
   expect-not socket.closed
-  expect-equals 0 server.handling-count_
+  expect-equals 0 server.handling-tasks_.size
   socket.close
 
 test-connection-shutdown:
