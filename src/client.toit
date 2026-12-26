@@ -921,6 +921,8 @@ class Client:
             use-stored-session-state_ tls-socket location
             tls-socket.handshake
             update-stored-session-state_ tls-socket location
+            // The security store may have waited, for example for the flash.
+            check-not-closed_ close-count
           block.call connection_
           success = true
           return
@@ -974,6 +976,8 @@ class Client:
       check-not-closed_ close-count
       if location.use-tls:
         socket = tls-wrapper_.wrap socket --server-name=(server-name_ or location.host)
+        // The wrapper may have waited for the handshake.
+        check-not-closed_ close-count
       connection_ = Connection socket --location=location --host=location.host-with-port
       connected = true
     finally:
