@@ -302,7 +302,11 @@ class Server:
         catch --trace --unwind=unwind-block:
           handler.call request writer  // Calls the block passed to listen.
       if writer.detached_: return true
-      if request.body.read:
+      // The client might never send the rest of its request. The timeout makes sure
+      // that 'close' doesn't wait for it forever.
+      unread/ByteArray? := null
+      with-timeout read-timeout: unread = request.body.read
+      if unread:
         // The request (eg. a POST request) was not fully read - should have
         // been closed and return null from read.
         closed := writer.close-on-exception_ "Internal Server error - request not fully read"
