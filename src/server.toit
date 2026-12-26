@@ -74,7 +74,7 @@ class Server:
   signal_/monitor.Signal ::= monitor.Signal
   max-tasks_/int
   task-count_/int := 0
-  handling-tasks_/List ::= []  // The tasks that are running a handler.
+  handling-tasks_/List ::= []  // The tasks that handle a request.
   is-closed_/bool := false
   closing-task_/Task? := null  // The task of the handler that closes the server.
 
@@ -267,6 +267,13 @@ class Server:
 
   // Returns true if the connection was detached, false if it was closed.
   run-connection_ connection/Connection handler/Lambda logger/log.Logger -> bool:
+    try:
+      return handle-requests_ connection handler logger
+    finally:
+      handling-tasks_.remove Task.current
+      raise-signal_
+
+  handle-requests_ connection/Connection handler/Lambda logger/log.Logger -> bool:
     if call-in-finalizer_: connection.call-in-finalizer_ = call-in-finalizer_
     while not is-closed_:
       request/RequestIncoming? := null
@@ -274,6 +281,9 @@ class Server:
         request = connection.read-request
       if is-closed_: return false
       if not request: return false  // Client closed connection.
+      // From here on 'close' waits for this request. If the connection ends or
+      // the task unwinds, then the caller removes the task again.
+      handling-tasks_.add Task.current
       request-logger := logger
       if request.method != "GET":
         request-logger = request-logger.with-tag "method" request.method
@@ -290,12 +300,7 @@ class Server:
         writer.write-headers STATUS-METHOD-NOT-ALLOWED --message="HEAD not implemented"
       else:
         catch --trace --unwind=unwind-block:
-          handling-tasks_.add Task.current
-          try:
-            handler.call request writer  // Calls the block passed to listen.
-          finally:
-            handling-tasks_.remove Task.current
-            raise-signal_
+          handler.call request writer  // Calls the block passed to listen.
       if writer.detached_: return true
       if request.body.read:
         // The request (eg. a POST request) was not fully read - should have
@@ -304,6 +309,8 @@ class Server:
         assert: closed
         throw "request not fully read: $request.path"
       writer.close
+      handling-tasks_.remove Task.current
+      raise-signal_
     return false
 
 class ResponseWriter extends Object with io.OutMixin:
