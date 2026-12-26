@@ -166,6 +166,9 @@ class Client:
   server-name_/string? ::= null
   tls-wrapper_/TlsWrapper
   connection_/Connection? := null
+  // The number of $close calls. A request that sees that the number has changed
+  // must not open or use another connection.
+  close-count_/int := 0
   security-store_/SecurityStore
   sensitive-headers_/List
 
@@ -898,14 +901,16 @@ class Client:
     // if it fails we need to reconnect.
     sdk-tls := location.use-tls and tls-wrapper_ is SdkTlsWrapper
     success := false
+    close-count := close-count_
     try:
       // Three attempts.  One with a reused connection, one with reused session
       // info and then a clean attempt.  The reason is that our TLS
       // implementation cannot currently fall back from an attempt with session
       // info to a from-scratch connection attempt.
       for attempt := 0; attempt < 3; attempt++:
-        reused := ensure-connection_ location
+        reused := ensure-connection_ location --close-count=close-count
         catch --unwind=(: attempt == 2
+            or close-count_ != close-count
             or ((not reused
                   or not retry-on-connection-close
                   or not is-close-exception_ it)
@@ -920,14 +925,16 @@ class Client:
           success = true
           return
         // We tried to reuse an already-open connection, but the server closed it.
-        connection_.close
+        connection := connection_
         connection_ = null
+        connection.close
         // Don't try again with session data if the connection attempt failed.
         if sdk-tls and not reused: security-store_.delete-session-data location.host location.port
     finally:
       if not success:
         if sdk-tls: security-store_.delete-session-data location.host location.port
-        if connection_:
+        // After a 'close' the connection belongs to a newer request.
+        if connection_ and close-count_ == close-count:
           connection_.close
           connection_ = null
 
@@ -943,29 +950,38 @@ class Client:
       security-store_.delete-session-data location.host location.port
 
   /// Returns true if the connection was reused.
-  ensure-connection_ location/ParsedUri_ -> bool:
-    if connection_ and connection_.is-open_:
-      if location.can-reuse-connection connection_.location_:
+  ensure-connection_ location/ParsedUri_ --close-count/int -> bool:
+    connection := connection_
+    if connection and connection.is-open_:
+      if location.can-reuse-connection connection.location_:
         // Remove any remnants of previous requests. The server may have stopped
         // sending, or may have closed the connection. In that case, or if there is
         // a lot of data left, a new connection is better.
         drain-error := catch:
-          with-timeout --ms=DRAIN-TIMEOUT-MS_: connection_.drain_
-        if drain-error: connection_.close
+          with-timeout --ms=DRAIN-TIMEOUT-MS_: connection.drain_
+        if drain-error: connection.close
+        check-not-closed_ close-count
         // The 'drain' may have closed the connection. Check again.
-        if connection_ and connection_.is-open_: return true
+        if connection.is-open_: return true
       else:
         // Hostname etc. didn't match so we need a new connection.
-        connection_.close
+        connection.close
+        check-not-closed_ close-count
     connection_ = null
+    connected := false
     socket/tcp.Socket := interface_.tcp-connect location.host location.port
     try:
+      check-not-closed_ close-count
       if location.use-tls:
         socket = tls-wrapper_.wrap socket --server-name=(server-name_ or location.host)
       connection_ = Connection socket --location=location --host=location.host-with-port
+      connected = true
     finally:
-      if not connection_: catch: socket.close
+      if not connected: catch: socket.close
     return false
+
+  check-not-closed_ close-count/int -> none:
+    if close-count_ != close-count: throw "Connection closed"
 
   /**
   The default port used based on the type of connection.
@@ -978,10 +994,17 @@ class Client:
   default-port -> int:
     return use-tls-by-default_ ? 443 : 80
 
+  /**
+  Closes the connection of this client.
+
+  If another task is waiting for a request on this client, then that request
+    throws.
+  */
   close:
-    if connection_:
-      connection_.close
+    close-count_++
+    if connection := connection_:
       connection_ = null
+      connection.close
       remove-finalizer this
 
   finalize_:
