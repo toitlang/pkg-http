@@ -12,6 +12,7 @@ import tls
 import .connection
 import .headers
 import .method
+import .pieces
 import .request
 import .response
 import .status-codes
@@ -650,7 +651,8 @@ class Client:
       --content-type/string?=null
       --follow-redirects/bool=true:
     parsed := parse_ uri --web-socket=false
-    return post_ data parsed --headers=headers --content-type=content-type --follow-redirects=follow-redirects
+    return post_ parsed --headers=headers --content-type=content-type --follow-redirects=follow-redirects:
+      io.Reader data
 
   /**
   Posts data on $path for the given server ($host, $port) using the $POST method.
@@ -689,7 +691,8 @@ class Client:
       --follow-redirects/bool=true
       --use-tls/bool?=null:
     parsed := parse_ host port path null use-tls --web-socket=false
-    return post_ data parsed --headers=headers --content-type=content-type --follow-redirects=follow-redirects
+    return post_ parsed --headers=headers --content-type=content-type --follow-redirects=follow-redirects:
+      io.Reader data
 
   parse_ uri/string --web-socket/bool -> ParsedUri_:
     default-scheme := use-tls-by-default_
@@ -716,10 +719,28 @@ class Client:
         --path=path
         --parse-port-in-host=false
 
-  post_ data/ByteArray parsed/ParsedUri_ -> Response
+  /**
+  Encodes the $object completely before anything is sent.
+
+  This way an object that can't be encoded doesn't leave an incomplete request on the
+    connection, the size is known for the "Content-Length" header, the body can be
+    sent again after a redirect, and other tasks can modify the $object while the
+    request is sent.
+  */
+  static encode-json_ object/any -> PiecesBuffer_:
+    buffer := PiecesBuffer_
+    json.encode-stream --writer=buffer object
+    return buffer
+
+  /**
+  The $create-body block is called for every request, and must return a new reader
+    for the body.
+  */
+  post_ parsed/ParsedUri_ -> Response
       --headers/Headers?
       --content-type/string?
-      --follow-redirects/bool:
+      --follow-redirects/bool
+      [create-body]:
 
     headers = headers ? headers.copy : Headers
 
@@ -739,7 +760,7 @@ class Client:
       response := null
       try-to-reuse_ parsed --no-retry-on-connection-close: | connection |
         request := connection.new-request POST parsed.path headers
-        request.body = io.Reader data
+        request.body = create-body.call
         response = request.send
 
       if follow-redirects and is-regular-redirect_ response.status-code:
@@ -772,10 +793,10 @@ class Client:
       --uri/string
       --headers/Headers?=null
       --follow-redirects/bool=true:
-    // TODO(florian): we should create the json dynamically.
-    encoded := json.encode object
+    encoded := encode-json_ object
     parsed := parse_ uri --web-socket=false
-    return post_ encoded parsed --headers=headers --content-type="application/json" --follow-redirects=follow-redirects
+    return post_ parsed --headers=headers --content-type="application/json" --follow-redirects=follow-redirects:
+      encoded.reader
 
   /**
   Posts the $object on $path for the given server ($host, $port) using the $POST method.
@@ -804,10 +825,10 @@ class Client:
       --headers/Headers?=null
       --follow-redirects/bool=true
       --use-tls/bool?=null:
-    // TODO(florian): we should create the json dynamically.
-    encoded := json.encode object
+    encoded := encode-json_ object
     parsed := parse_ host port path null use-tls --web-socket=false
-    return post_ encoded parsed --headers=headers --content-type="application/json" --follow-redirects=follow-redirects
+    return post_ parsed --headers=headers --content-type="application/json" --follow-redirects=follow-redirects:
+      encoded.reader
 
   /**
   Variant of $(post-form map --host).
@@ -885,7 +906,8 @@ class Client:
       --follow-redirects/bool=true:
     encoded := url-encode_ map
 
-    return post_ encoded parsed --headers=headers --content-type="application/x-www-form-urlencoded" --follow-redirects=follow-redirects
+    return post_ parsed --headers=headers --content-type="application/x-www-form-urlencoded" --follow-redirects=follow-redirects:
+      io.Reader encoded
 
   try-to-reuse_ location/ParsedUri_
       --retry-on-connection-close/bool=true
