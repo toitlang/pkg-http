@@ -123,6 +123,7 @@ class Server:
     // Mark this server as closed. We won't accept any new connections anymore, but
     // still handle existing connections.
     is-closed_ = true
+    signal_.raise
     // Wait until all tasks are done.
     signal_.wait: handling-count_ == 0
     if server-socket_:
@@ -169,72 +170,128 @@ class Server:
   ```
   */
   listen server-socket/tcp.ServerSocket handler/Lambda -> none:
+    failures := 0
     while not is-closed_:
-      // Reserve the task we might start.
-      signal_.wait: task-count_ < max-tasks_
-      task-count_++
-      // Keep track of who needs to release the reserved task.
-      must-release-reserved-task := true
-      try:  // A try to ensure that we release the reserved task if necessary.
-        if is-closed_: break
-        accepted/tcp.Socket? := null
-        catch --unwind=(: not is-closed_):
-          accepted = server-socket.accept
-        if not accepted: continue
+      // The clients decide how many connections there are, so there might not be enough
+      // memory for all of them. A temporary lack of memory must not end the server.
+      exception := catch --unwind=(: not is-out-of-memory_ it or (not is-closed_ and ++failures > MAX-MEMORY-FAILURES_)):
+        accept-connection_ server-socket handler
+      if exception:
+        if not is-closed_: wait-for-memory_
+      else:
+        failures = 0
 
-        socket/tcp.Socket := accepted
-        address/net.SocketAddress? := null
-        // The peer may reset the connection between the accept and the first
-        // read (connect scans, aborted clients, ...), in which case
-        // `peer-address` throws on host.
-        peer-address-error := catch:
-          address = socket.peer-address
-        if peer-address-error:
-          logger_.debug "client connection setup failed" --tags={"reason": peer-address-error}
-          catch: socket.close
-          continue
+  // How often in a row the server may run out of memory while it accepts a connection. If
+  // there is still not enough memory then, trying again would only keep other tasks from
+  // releasing some.
+  static MAX-MEMORY-FAILURES_ ::= 100
 
-        if use-tls_:
-          socket = tls.Socket.server socket
-            --certificate=certificate_
-            --root-certificates=root-certificates_
+  // Waits until a connection has ended, or for a short time.
+  wait-for-memory_ -> none:
+    count := task-count_
+    timeout := catch: with-timeout --ms=500: signal_.wait: task-count_ < count or is-closed_
+    // Without memory for the timeout wait for a connection. There is nothing to wait
+    // for if there isn't any; yield so other tasks get a chance to free memory.
+    if is-out-of-memory_ timeout:
+      if count > 0:
+        catch: signal_.wait: task-count_ < count or is-closed_
+      else:
+        yield
 
-        connection := Connection --location=null socket
-        logger := logger_.with-tag "peer" address
-        logger.debug "client connected"
+  static is-out-of-memory_ exception -> bool:
+    return exception == "OUT_OF_MEMORY"
+        or exception == "MALLOC_FAILED"
+        or exception == "ALLOCATION_FAILED"
 
-        // This code can be run in the current task or in a child task.
-        handle-connection-closure := ::
-          try:  // A try to ensure the semaphore is upped in the child task.
-            detached := false
-            e := catch --trace=(: not is-close-exception_ it and it != DEADLINE-EXCEEDED-ERROR):
-              detached = run-connection_ connection handler logger
-            connection.close-write_
+  // Waits for a connection and runs it, in a new task if that is allowed.
+  accept-connection_ server-socket/tcp.ServerSocket handler/Lambda -> none:
+    // Reserve the task we might start.
+    signal_.wait: task-count_ < max-tasks_
+    task-count_++
+    // Keep track of who needs to release the reserved task and close the socket.
+    must-release-reserved-task := true
+    accepted/tcp.Socket? := null
+    socket/tcp.Socket? := null
+    connection/Connection? := null
+    try:  // A try to ensure that we release the reserved task if necessary.
+      if is-closed_: return
+      catch --unwind=(: not is-closed_):
+        accepted = server-socket.accept
+      if not accepted: return
+
+      socket = accepted
+      address/net.SocketAddress? := null
+      // The peer may reset the connection between the accept and the first
+      // read (connect scans, aborted clients, ...), in which case
+      // `peer-address` throws on host.
+      peer-address-error := catch:
+        address = socket.peer-address
+      if peer-address-error:
+        logger_.debug "client connection setup failed" --tags={"reason": peer-address-error}
+        return
+
+      if use-tls_:
+        socket = tls.Socket.server socket
+          --certificate=certificate_
+          --root-certificates=root-certificates_
+
+      connection = Connection --location=null socket
+      logger := logger_.with-tag "peer" address
+      logger.debug "client connected"
+
+      // This code can be run in the current task or in a child task.
+      active-connection ::= connection
+      handle-connection-closure := ::
+        try:  // A try to ensure the semaphore is upped in the child task.
+          detached := false
+          e := catch --trace=(: not is-close-exception_ it and it != DEADLINE-EXCEEDED-ERROR):
+            detached = run-connection_ active-connection handler logger
+          // Nobody reads from the connection anymore, even if the request
+          // wasn't fully read. Does nothing if the socket was detached.
+          // Closing may fail if the peer reset the connection.
+          critical-do --no-respect-deadline: catch: active-connection.close
+          // If there isn't enough memory for the log message, then an exception
+          // would end the process.
+          catch --unwind=(: not is-out-of-memory_ it):
             close-logger := e ? logger.with-tag "reason" e : logger
             if detached:
               close-logger.debug "client socket detached"
             else:
               close-logger.debug "connection ended"
-          finally:
-            task-count_--
-            signal_.raise
-        // End of code that can be run in the current task or in a child task.
-
-        // The closure releases the reserved task, so we must not do it here.
-        // Only clear the flag once we know the closure will run.
-        if max-tasks_ > 1:
-          task --background handle-connection-closure
-          must-release-reserved-task = false
-        else:
-          // For the single-task case, just run the connection in the current task.
-          must-release-reserved-task = false
-          handle-connection-closure.call
-      finally:
-        // Release the reserved task if the code threw before we entered
-        // the `handle-connection-closure` function.
-        if must-release-reserved-task:
+        finally:
           task-count_--
-          signal_.raise
+          raise-signal_
+      // End of code that can be run in the current task or in a child task.
+
+      // The closure releases the reserved task, so we must not do it here.
+      // Only clear the flag once we know the closure will run.
+      if max-tasks_ > 1:
+        task --background handle-connection-closure
+        must-release-reserved-task = false
+      else:
+        // For the single-task case, just run the connection in the current task.
+        must-release-reserved-task = false
+        handle-connection-closure.call
+    finally:
+      // Clean up if the code returned or threw before we entered the
+      // `handle-connection-closure` function.
+      if must-release-reserved-task:
+        task-count_--
+        critical-do --no-respect-deadline:
+          if connection:
+            catch: connection.close
+          else if socket:
+            catch: socket.close
+          // On older SDKs `tls.Socket.close` can throw before closing the
+          // underlying TCP socket; ensure the accepted socket is always closed.
+          if accepted and accepted != socket:
+            catch: accepted.close
+        raise-signal_
+
+  // Wakes the tasks that wait for a change of the counts, even if the current task
+  // is canceled.
+  raise-signal_ -> none:
+    critical-do --no-respect-deadline: signal_.raise
 
   web-socket request/RequestIncoming response-writer/ResponseWriter -> WebSocket?:
     nonce := WebSocket.check-server-upgrade-request_ request response-writer
