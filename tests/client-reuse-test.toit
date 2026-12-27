@@ -115,6 +115,9 @@ test-truncated-response network/net.Client:
     read-head socket
     if index == 0:
       socket.out.write "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+      // On Windows, released SDKs lose data that was written right before 'close'.
+      socket.out.close
+      socket.in.drain
       socket.close
     else:
       respond socket "$index"
