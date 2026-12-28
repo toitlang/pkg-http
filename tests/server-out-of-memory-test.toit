@@ -22,7 +22,11 @@ class FailingServerSocket implements tcp.ServerSocket:
   local-address -> net.SocketAddress: return socket_.local-address
   close: socket_.close
   accept -> tcp.Socket:
-    socket := socket_.accept
+    // On SDKs <= v2.0.0, ServerSocket.accept can return null spuriously when
+    // the sticky READ state is set on an empty backlog.
+    socket/tcp.Socket? := null
+    while not socket:
+      socket = socket_.accept
     count++
     if count % 2 == 0: return socket
     // The socket library closes a connection for which there isn't enough memory.
