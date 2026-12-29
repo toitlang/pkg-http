@@ -64,6 +64,9 @@ class ChunkedReader_ extends io.Reader:
         return result
 
       raw-length := reader_.read-bytes-up-to '\r'
+      // Invalid until the size (and the end of the body) is parsed. Everything below can
+      // throw, for example the conversion to a string.
+      left-in-chunk_ = -1
       expect_ '\n'
 
       length := raw-length.to-string
@@ -73,10 +76,10 @@ class ChunkedReader_ extends io.Reader:
       length.do:
         if not '0' <= it <= '9' and not 'a' <= it <= 'f' and not 'A' <= it <= 'F':
           protocol-error_
-      left-in-chunk_ = int.parse length --radix=16 --if-error=: protocol-error_
+      size := int.parse length --radix=16 --if-error=: protocol-error_
 
       // End is indicated by a zero hex length.
-      if left-in-chunk_ == 0:
+      if size == 0:
         // Consume optional trailers through the empty line. Trailers don't
         // change the framing or the headers already exposed to the caller.
         while true:
@@ -85,6 +88,7 @@ class ChunkedReader_ extends io.Reader:
           if trailer.is-empty: break
         connection_.reading-done_ this
         connection_ = null
+      left-in-chunk_ = size
 
   expect_ byte/int:
     b := reader_.peek-byte 0

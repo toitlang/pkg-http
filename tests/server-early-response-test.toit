@@ -22,7 +22,9 @@ main:
   with-timeout --ms=60_000:
     test-early-response network
     test-endless-request network
-    test-invalid-chunk network
+    test-invalid-chunk network "XX".to-byte-array --error="PROTOCOL_ERROR"
+    // Not valid UTF-8.
+    test-invalid-chunk network #[0xff] --error="ILLEGAL_UTF_8"
   network.close
 
 test-early-response network/net.Client:
@@ -63,6 +65,7 @@ test-early-response network/net.Client:
   response/http.Response := post.call "/read" 5
   expect-equals "read 5" response.body.read-all.to-string
   client.close
+  server.close  // Otherwise the server could report that its socket is closed.
   server-task.cancel
   server-socket.close
 
@@ -89,12 +92,13 @@ test-endless-request network/net.Client:
   client.close
   sender.cancel
   endless.close
+  server.close  // Otherwise the server could report that its socket is closed.
   server-task.cancel
   server-socket.close
 
 // After an invalid chunk, the rest of the body must not be mistaken for a new
 // request.
-test-invalid-chunk network/net.Client:
+test-invalid-chunk network/net.Client size-line/ByteArray --error/string:
   server-socket := network.tcp-listen 0
   server := http.Server --logger=LOGGER
   handled := 0
@@ -104,12 +108,17 @@ test-invalid-chunk network/net.Client:
       writer.out.write "read $request.body.read-all.size"
 
   socket := network.tcp-connect "localhost" server-socket.local-address.port
-  socket.out.write "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nXX\r\n0\r\n\r\n"
-  socket.out.write "GET / HTTP/1.1\r\n\r\n"
-  expect-equals "HTTP/1.1 500 Internal Server error - PROTOCOL_ERROR" socket.in.read-line
+  // In one piece, so that the server doesn't close the connection with unread data. That
+  // could reset the connection before we have read the response.
+  socket.out.write
+      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to-byte-array
+          + size-line
+          + "\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n".to-byte-array
+  expect-equals "HTTP/1.1 500 Internal Server error - $error" socket.in.read-line
   // The server closes the connection.
   socket.in.drain
   expect-equals 1 handled
   socket.close
+  server.close  // Otherwise the server could report that its socket is closed.
   server-task.cancel
   server-socket.close
