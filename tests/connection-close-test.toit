@@ -6,6 +6,7 @@ import expect show *
 import http
 import net
 import net.tcp
+import system
 
 /**
 Tests that the client and the server close the connection after an exchange if
@@ -83,9 +84,14 @@ test-server network/net.Client:
       with-timeout --ms=500:
         while chunk := socket.in.read: data += chunk
         closes = true
-    expect (data.to-string.contains "hello")
     expect-equals entry[2] closes
-    expect-equals entry[2] (data.to-string.contains "Connection: close\r\n")
+    // On Windows, SDKs before v2.0.0-alpha.199 can discard data that wasn't sent yet
+    // when the server closes the connection right after writing the response.
+    is-old-windows := system.platform == system.PLATFORM-WINDOWS and
+        system.vm-sdk-version.starts-with "v2.0.0-alpha.1"
+    if not (entry[2] and is-old-windows):
+      expect (data.to-string.contains "hello")
+      expect-equals entry[2] (data.to-string.contains "Connection: close\r\n")
     socket.close
   server-task.cancel
   server-socket.close
