@@ -80,8 +80,9 @@ class Server:
   signal_/monitor.Signal ::= monitor.Signal
   max-tasks_/int
   task-count_/int := 0
-  handling-count_/int := 0
+  handling-tasks_/List ::= []  // The tasks that handle a request.
   is-closed_/bool := false
+  closing-task_/Task? := null  // The task of the handler that closes the server.
 
   // The server socket if it was created by the server and needs
   // be closed when the server is closed.
@@ -122,7 +123,9 @@ class Server:
   Closes the server.
 
   If the server is in the process of handling requests, it will
-    finish the requests before returning from this method.
+    finish the requests before returning from this method. If this method is
+    called by a handler, it only waits for the other requests. In that case
+    $(listen network port handler) returns when that handler is done.
   */
   close -> none:
     if is-closed_: return
@@ -130,11 +133,18 @@ class Server:
     // still handle existing connections.
     is-closed_ = true
     signal_.raise
-    // Wait until all tasks are done.
-    signal_.wait: handling-count_ == 0
-    if server-socket_:
-      server-socket_.close
-      server-socket_ = null
+    is-handler := handling-tasks_.contains Task.current
+    if is-handler: closing-task_ = Task.current
+    try:
+      // Wait until all tasks are done, except for the current one.
+      signal_.wait: handling-tasks_.size == (is-handler ? 1 : 0)
+    finally:
+      close-server-socket_
+
+  close-server-socket_ -> none:
+    socket := server-socket_
+    server-socket_ = null
+    if socket: socket.close
 
   /** Whether this server has been closed. */
   is-closed -> bool:
@@ -149,7 +159,11 @@ class Server:
   */
   listen network/tcp.Interface port/int handler/Lambda -> none:
     server-socket_ = network.tcp-listen port
-    listen server-socket_ handler
+    try:
+      listen server-socket_ handler
+    finally:
+      // Without this, the port would stay in use after an error or a cancelation.
+      close-server-socket_
 
   /**
   Sets up an HTTP server on the given TCP server socket.
@@ -186,6 +200,9 @@ class Server:
         if not is-closed_: wait-for-memory_
       else:
         failures = 0
+    // If a handler closed the server, let it finish its response. The program might
+    // end when this method returns.
+    signal_.wait: not closing-task_
 
   // How often in a row the server may run out of memory while it accepts a connection. If
   // there is still not enough memory then, trying again would only keep other tasks from
@@ -265,6 +282,7 @@ class Server:
             else:
               close-logger.debug "connection ended"
         finally:
+          if closing-task_ == Task.current: closing-task_ = null
           task-count_--
           raise-signal_
       // End of code that can be run in the current task or in a child task.
@@ -307,6 +325,13 @@ class Server:
 
   // Returns true if the connection was detached, false if it was closed.
   run-connection_ connection/Connection handler/Lambda logger/log.Logger -> bool:
+    try:
+      return handle-requests_ connection handler logger
+    finally:
+      handling-tasks_.remove Task.current
+      raise-signal_
+
+  handle-requests_ connection/Connection handler/Lambda logger/log.Logger -> bool:
     if call-in-finalizer_: connection.call-in-finalizer_ = call-in-finalizer_
     connection.read-timeout_ = read-timeout
     while not is-closed_:
@@ -315,6 +340,9 @@ class Server:
         request = connection.read-request
       if is-closed_: return false
       if not request: return false  // Client closed connection.
+      // From here on 'close' waits for this request. If the connection ends or
+      // the task unwinds, then the caller removes the task again.
+      handling-tasks_.add Task.current
       request-logger := logger
       if request.method != "GET":
         request-logger = request-logger.with-tag "method" request.method
@@ -331,19 +359,17 @@ class Server:
         writer.write-headers STATUS-METHOD-NOT-ALLOWED --message="HEAD not implemented"
       else:
         catch --trace --unwind=unwind-block:
-          handling-count_++
-          try:
-            handler.call request writer  // Calls the block passed to listen.
-          finally:
-            handling-count_--
-            signal_.raise
+          handler.call request writer  // Calls the block passed to listen.
       if writer.detached_: return true
       writer.close
       if not connection.is-open_: return false
       // Skip what the handler didn't read of the request. If we just closed the
       // connection, then a client that is still sending would get a connection
-      // reset instead of the response.
+      // reset instead of the response. The timeout makes sure that 'close' doesn't
+      // wait for it forever.
       with-timeout read-timeout: request.body.drain
+      handling-tasks_.remove Task.current
+      raise-signal_
     return false
 
 class ResponseWriter extends Object with io.OutMixin:
