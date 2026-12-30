@@ -65,6 +65,12 @@ An HTTP server.
 class Server:
   static DEFAULT-READ-TIMEOUT/Duration ::= Duration --s=30
 
+  /**
+  The longest time the server waits for a request.
+
+  Also limits every read from the body of a request. If the client doesn't send
+    any data for this time, then the read throws $DEADLINE-EXCEEDED-ERROR.
+  */
   read-timeout/Duration
 
   logger_/log.Logger
@@ -327,6 +333,7 @@ class Server:
 
   handle-requests_ connection/Connection handler/Lambda logger/log.Logger -> bool:
     if call-in-finalizer_: connection.call-in-finalizer_ = call-in-finalizer_
+    connection.read-timeout_ = read-timeout
     while not is-closed_:
       request/RequestIncoming? := null
       with-timeout read-timeout:
@@ -354,17 +361,13 @@ class Server:
         catch --trace --unwind=unwind-block:
           handler.call request writer  // Calls the block passed to listen.
       if writer.detached_: return true
-      // The client might never send the rest of its request. The timeout makes sure
-      // that 'close' doesn't wait for it forever.
-      unread/ByteArray? := null
-      with-timeout read-timeout: unread = request.body.read
-      if unread:
-        // The request (eg. a POST request) was not fully read - should have
-        // been closed and return null from read.
-        closed := writer.close-on-exception_ "Internal Server error - request not fully read"
-        assert: closed
-        throw "request not fully read: $request.path"
       writer.close
+      if not connection.is-open_: return false
+      // Skip what the handler didn't read of the request. If we just closed the
+      // connection, then a client that is still sending would get a connection
+      // reset instead of the response. The timeout makes sure that 'close' doesn't
+      // wait for it forever.
+      with-timeout read-timeout: request.body.drain
       handling-tasks_.remove Task.current
       raise-signal_
     return false
@@ -379,9 +382,20 @@ class ResponseWriter extends Object with io.OutMixin:
   body-writer_/io.CloseableWriter? := null
   content-length_/int? := null
   detached_/bool := false
+  out_/ResponseOut_? := null
 
   constructor .connection_ .request_ .logger_:
     headers_ = Headers
+
+  out -> io.Writer:
+    result := out_
+    if not result:
+      result = ResponseOut_ this
+      out_ = result
+    return result
+
+  mark-writer-closed_ -> none:
+    if out_: out_.mark-closed_
 
   headers -> Headers:
     if body-writer_: throw "headers already written"
@@ -389,7 +403,12 @@ class ResponseWriter extends Object with io.OutMixin:
 
   write-headers status-code/int --message/string?=null:
     if body-writer_: throw "headers already written"
-    has-body := status-code != STATUS-NO-CONTENT and request_.method != "HEAD"
+    // These responses end after the headers. The client would take a body for
+    // the start of the next response.
+    has-body := status-code != STATUS-NO-CONTENT
+        and status-code != 304
+        and not is-information-status-code status-code
+        and request_.method != "HEAD"
     write-headers_
         status-code
         --message=message
@@ -410,7 +429,9 @@ class ResponseWriter extends Object with io.OutMixin:
     if body-writer_: return
     // Keep track of the content length, so we can report an error if not enough
     // data is written.
-    if content-length:
+    if not has-body:
+      content-length_ = null
+    else if content-length:
       content-length_ = content-length
     else if headers.contains "Content-Length":
       content-length_ = int.parse (headers.single "Content-Length")
@@ -420,6 +441,8 @@ class ResponseWriter extends Object with io.OutMixin:
         --is-client-request=false
         --content-length=content-length
         --has-body=has-body
+        // The length in a 304 response is the one of the resource.
+        --omit-length=(status-code == 304)
 
   /**
   Redirects the request to the given $location.
@@ -462,6 +485,10 @@ class ResponseWriter extends Object with io.OutMixin:
 
   This method is automatically called after the block if the
     user's router did not call it.
+
+  If nothing was written, and neither $write-headers nor $redirect was called, then
+    the client gets an internal server error (500). To send an empty response, write
+    empty data, or set the "Content-Length" header to 0.
   */
   close -> none:
     mark-writer-closed_
@@ -478,6 +505,9 @@ class ResponseWriter extends Object with io.OutMixin:
         // Will hard close the connection.
         close-on-exception_ "Not enough data produced by server"
         return
+    else if (headers_.single "Content-Length") == "0":
+      // The empty body is intended, for example because the server sends an empty file.
+      write-headers_ STATUS-OK --message=null --content-length=null --has-body=false
     else:
       // Nothing was written, yet we are already closing.  This indicates
       // We return a 500 error code and log the issue.  We don't need to close
@@ -495,3 +525,18 @@ class ResponseWriter extends Object with io.OutMixin:
     connection_ = null
     mark-writer-closed_
     return socket
+
+class ResponseOut_ extends io.Writer:
+  response-writer_/ResponseWriter
+
+  constructor .response-writer_:
+
+  try-write_ data/io.Data from/int to/int -> int:
+    return response-writer_.try-write_ data from to
+
+  write-from reader/io.Reader --flush/bool=false -> none:
+    super reader --flush=flush
+    // The reader might not have had any data, for example for an empty file. Make sure
+    // that the headers are sent, so that the empty response isn't taken for a mistake
+    // of the handler.
+    if processed == 0: write #[]

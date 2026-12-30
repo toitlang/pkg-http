@@ -26,7 +26,9 @@ This is an adapter that converts a chunked stream (RFC 2616) to a stream of
 class ChunkedReader_ extends io.Reader:
   connection_/Connection? := null
   reader_/io.Reader? := ?
-  left-in-chunk_ := 0 // How much more raw data we are waiting for before the next size line.
+  // How much more raw data we are waiting for before the next size line.
+  // Negative if the format was invalid. We then don't know where the body ends.
+  left-in-chunk_ := 0
 
   constructor .connection_ .reader_:
 
@@ -44,9 +46,14 @@ class ChunkedReader_ extends io.Reader:
     return r
 
   read_ -> ByteArray?:
+    if not connection_: return null
+    return connection_.with-read-timeout_: read-chunk_
+
+  read-chunk_ -> ByteArray?:
     while true:
       if not connection_:
         return null
+      if left-in-chunk_ < 0: protocol-error_
       if left-in-chunk_ > 0:
         result := reader_.read --max-size=left-in-chunk_
         if not result: throw io.Reader.UNEXPECTED-END-OF-READER
@@ -57,19 +64,22 @@ class ChunkedReader_ extends io.Reader:
         return result
 
       raw-length := reader_.read-bytes-up-to '\r'
+      // Invalid until the size (and the end of the body) is parsed. Everything below can
+      // throw, for example the conversion to a string.
+      left-in-chunk_ = -1
       expect_ '\n'
 
       length := raw-length.to-string
       extension := length.index-of ";"
       if extension >= 0: length = length[..extension].trim
-      if length.is-empty: throw "PROTOCOL_ERROR"
+      if length.is-empty: protocol-error_
       length.do:
         if not '0' <= it <= '9' and not 'a' <= it <= 'f' and not 'A' <= it <= 'F':
-          throw "PROTOCOL_ERROR"
-      left-in-chunk_ = int.parse length --radix=16
+          protocol-error_
+      size := int.parse length --radix=16 --if-error=: protocol-error_
 
       // End is indicated by a zero hex length.
-      if left-in-chunk_ == 0:
+      if size == 0:
         // Consume optional trailers through the empty line. Trailers don't
         // change the framing or the headers already exposed to the caller.
         while true:
@@ -78,11 +88,18 @@ class ChunkedReader_ extends io.Reader:
           if trailer.is-empty: break
         connection_.reading-done_ this
         connection_ = null
+      left-in-chunk_ = size
 
   expect_ byte/int:
     b := reader_.peek-byte 0
-    if b != byte: throw "PROTOCOL_ERROR"
+    if b != byte: protocol-error_
     reader_.skip 1
+
+  // Makes sure that all following reads throw as well. Otherwise, the rest of
+  // the body could be mistaken for the next request.
+  protocol-error_ -> none:
+    left-in-chunk_ = -1
+    throw "PROTOCOL_ERROR"
 
 /**
 Deprecated for public use. Use the type $io.CloseableWriter instead.
@@ -94,6 +111,9 @@ class ChunkedWriter extends ChunkedWriter_:
 
 class ChunkedWriter_ extends io.CloseableWriter:
   static CRLF_ ::= "\r\n"
+  // Chunks of up to this size are copied, so that they can be sent with a single
+  // write. Every write leads to a packet, and with TLS to a record, of its own.
+  static MAX-COPY-SIZE_ ::= 1024
 
   connection_/Connection? := null
   writer_/io.Writer
@@ -107,7 +127,15 @@ class ChunkedWriter_ extends io.CloseableWriter:
   try-write_ data/io.Data from/int to/int -> int:
     size := to - from
     if size == 0: return 0
-    write-header_ size
+    header := "$(%x size)\r\n"
+    if size <= MAX-COPY-SIZE_:
+      chunk := ByteArray header.size + size + 2
+      chunk.replace 0 header
+      data.write-to-byte-array chunk --at=header.size from to
+      chunk.replace (header.size + size) CRLF_
+      writer_.write chunk
+      return size
+    writer_.write header
     writer_.write data from to  // Always writes all data.
     // Once we've sent the data, the other side might conclude that
     // they have gotten everything they need, so we don't want to throw
@@ -121,12 +149,6 @@ class ChunkedWriter_ extends io.CloseableWriter:
     // is redundant, so we don't want to throw exceptions if the other side
     // closes the connection at this point.
     catch:
-      writer_.write "0"
-      writer_.write CRLF_
-      writer_.write CRLF_
+      writer_.write "0\r\n\r\n"
     connection_.writing-done_ this
     connection_ = null
-
-  write-header_ length/int:
-    writer_.write (length.to-string --radix=16)
-    writer_.write CRLF_

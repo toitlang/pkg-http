@@ -138,8 +138,10 @@ test-websocket-transport-close:
 test-websocket-header:
   socket := FaultSocket
   websocket := http.WebSocket socket --no-client
+  // The header is sent on its own if the payload is big.
+  writer := websocket.start-sending --size=2000 --opcode=1
   socket.out.fail-write = true
-  expect-throw WRITE-ERROR: websocket.start-sending --size=1 --opcode=1
+  expect-throw WRITE-ERROR: writer.write "a" * 2000
   expect-aborted socket websocket
 
 test-websocket-payload --streaming/bool=false:
@@ -151,7 +153,7 @@ test-websocket-payload --streaming/bool=false:
     expect-throw WRITE-ERROR: writer.write "a"
   else:
     socket.out.fail-at = 1  // Fail the payload after send's header succeeds.
-    expect-throw WRITE-ERROR: websocket.send "b"
+    expect-throw WRITE-ERROR: websocket.send "b" * 2000
   expect-aborted socket websocket
 
 test-websocket-final:
@@ -286,7 +288,7 @@ test-websocket-queued-ping:
   websocket := http.WebSocket socket --no-client
   writer := websocket.start-sending --size=1 --opcode=1
   websocket.ping "a"
-  socket.out.fail-at = 2  // Message header and payload succeed, then ping fails.
+  socket.out.fail-at = 1  // The message succeeds, then ping fails.
   expect-throw WRITE-ERROR: writer.write "b"
   expect-aborted socket websocket
 

@@ -25,6 +25,7 @@ OPCODE-CLOSE_        ::= 8
 OPCODE-PING_         ::= 9
 OPCODE-PONG_         ::= 10
 FIN-FLAG_            ::= 0x80
+CONTROL-FLAG_        ::= 0x08  // Set in the opcodes of all control frames.
 EIGHT-BYTE-SIZE_     ::= 127
 TWO-BYTE-SIZE_       ::= 126
 MAX-ONE-BYTE-SIZE_   ::= 125
@@ -38,6 +39,9 @@ Obtained from the $Client.web-socket or the $Server.web-socket methods.
 Currently does not implement ping and pong packets.
 */
 class WebSocket:
+  // The longest time we wait until we can send the close packet.
+  static CLOSE-TIMEOUT_ ::= Duration --s=2
+
   socket_ /tcp.Socket
   current-writer_ /WebSocketWriter? := null
   writer-semaphore_ := Semaphore --count=1
@@ -70,20 +74,11 @@ class WebSocket:
   receive --force-byte-array=false -> any?:
     reader := start-receiving
     if reader == null: return null
-    list := []
-    while chunk := reader.read:
-      list.add chunk
-    text := reader.is-text and not force-byte-array
-    if list.size == 0: return text ? "" : #[]
-    if list.size == 1: return text ? list[0].to-string : list[0]
-    size := list.reduce --initial=0: | sz byte-array | sz + byte-array.size
-    result := ByteArray size
-    position := 0
-    list.do:
-      result.replace position it
-      position += it.size
-    list = []  // Free up some memory before the big to_string.
-    return text ? result.to-string : result
+    // Knows the size of the message, if it isn't fragmented, and then doesn't need
+    // twice the memory.
+    message := reader.read-all
+    if reader.is-text and not force-byte-array: return message.to-string
+    return message
 
   /**
   Returns a reader for the next message sent to us on the WebSocket.
@@ -117,7 +112,8 @@ class WebSocket:
       payload := #[]
       while packet := next-fragment.read:
         payload += packet
-      schedule-ping_ payload OPCODE-PONG_
+      // We can't answer anymore after close-write, but can still receive messages.
+      if not write-closed_: schedule-ping_ payload OPCODE-PONG_
       return null
     return next-fragment
 
@@ -128,23 +124,37 @@ class WebSocket:
     reader := socket_.in
     if not reader.try-ensure-buffered 1: return null
 
-    control-bits := reader.read-byte
-    masking-length-byte := reader.read-byte
+    // Don't consume anything before all of it is here. Otherwise, a timeout would
+    // leave the reader in the middle of the header, and the next call would take
+    // the rest for a new one.
+    control-bits := reader.peek-byte 0
+    masking-length-byte := reader.peek-byte 1
     masking := (masking-length-byte & MASKING-FLAG_) != 0
     len := masking-length-byte & 0x7f
-
-    if len == TWO-BYTE-SIZE_:
-      len = reader.big-endian.read-uint16 // BIG_ENDIAN.uint16 pending_ 2
-    else if len == EIGHT-BYTE-SIZE_:
-      len = reader.big-endian.read-int64  // BIG_ENDIAN.int64 pending_ 2
+    header-size := 2
+    if len == TWO-BYTE-SIZE_: header-size += 2
+    else if len == EIGHT-BYTE-SIZE_: header-size += 8
+    if masking: header-size += 4
+    is-control := control-bits & CONTROL-FLAG_ != 0
+    // Control frames are small, and can't be fragmented.
+    is-ok := not is-control or (len <= MAX-ONE-BYTE-SIZE_ and control-bits & FIN-FLAG_ != 0)
+    if is-ok:
+      // The payload of a control frame is handled together with its header.
+      reader.ensure-buffered header-size + (is-control ? len : 0)
+      reader.skip 2
+      if len == TWO-BYTE-SIZE_:
+        len = reader.big-endian.read-uint16
+      else if len == EIGHT-BYTE-SIZE_:
+        len = reader.big-endian.read-int64
+        is-ok = len >= 0
 
     masking-bytes := null
-    if masking:
+    if is-ok and masking:
       masking-bytes = reader.read-bytes 4
       if masking-bytes == #[0, 0, 0, 0]:
         masking-bytes = null
     result := FragmentReader_ this len control-bits --masking-bytes=masking-bytes
-    if not result.is-ok_:
+    if not is-ok or not result.is-ok_:
       close --status-code=STATUS-WEBSOCKET-PROTOCOL-ERROR
       throw "PROTOCOL_ERROR"
 
@@ -209,23 +219,27 @@ class WebSocket:
           writer-semaphore_.up
 
   /**
-  Send a ping with the given $payload, which is a string or a ByteArray.
+  Send a ping with the given $payload, which is a string or a ByteArray of at
+    most 125 bytes.
   Any pongs we get back are ignored.
   If we are in the middle of sending a long message that was started with
     $start-sending then the ping may be interleaved with the fragments of the
     long message.
   */
   ping payload -> none:
+    if payload.size > MAX-ONE-BYTE-SIZE_: throw "INVALID_ARGUMENT"
     schedule-ping_ payload OPCODE-PING_
 
   schedule-ping_ payload opcode/int -> none:
     if write-closed_: throw "ALREADY_CLOSED"
     if current-writer_:
-      current-writer_.pending-pings_.add [opcode, payload]
+      current-writer_.add-ping_ opcode payload
     else:
       writer-semaphore_.down
       try:
-        if write-closed_: throw "ALREADY_CLOSED"
+        if write-closed_:
+          if opcode == OPCODE-PONG_: return
+          throw "ALREADY_CLOSED"
         // Send immediately.
         writer := WebSocketWriter.private_ this payload.size --masking=is-client_ --opcode=opcode
         writer.write payload
@@ -238,7 +252,9 @@ class WebSocket:
     // Temporary control-frame writers don't own the message semaphore.
     if current-writer_ != writer: return
     current-writer_ = null
-    writer-semaphore_.up
+    // Also when the task is canceled. Other tasks might wait for the semaphore.
+    critical-do --no-respect-deadline:
+      writer-semaphore_.up
 
   write_ data/io.Data from=0 to=data.byte-size -> none:
     success := false
@@ -289,7 +305,8 @@ class WebSocket:
   Call this if we are done transmitting messages, but we may have a different
     task still receiving messages on the connection.
   If we are in a suitable place in the protocol, sends a close packet first.
-    Otherwise, it will close abruptly, without sending the packet.
+    Otherwise, or if the peer doesn't read, it will close abruptly, without
+    sending the packet.
   Most peers will respond by closing the other direction.
   */
   close-write --status-code/int=STATUS-WEBSOCKET-NORMAL-CLOSURE:
@@ -298,21 +315,16 @@ class WebSocket:
     success := false
     try:
       if current-writer_ == null:
-        writer-semaphore_.down
-        try:
-          // If we are not in the middle of a message, we can send a close packet.
-          catch:  // Catch because the write end may already be closed.
-            writer := WebSocketWriter.private_ this 2 --masking=is-client_ --opcode=OPCODE-CLOSE_
-            payload := ByteArray 2
-            BIG-ENDIAN.put-uint16 payload 0 status-code
-            writer.write payload
-            writer.close
-        finally:
-          critical-do --no-respect-deadline:
-            writer-semaphore_.up
+        // If we are not in the middle of a message, we can send a close packet.
+        // Catch because the write end may already be closed, and because the peer
+        // might not read anymore. In that case, a ping can block us forever.
+        catch:
+          with-timeout CLOSE-TIMEOUT_: send-close-frame_ status-code
       // Another task may have fully closed while the close frame was sent.
       if not closed_:
-        catch --unwind=(: not closed_): socket_.out.close
+        catch --unwind=(: not closed_):
+          // A TLS socket has to send an alert, which can block, too.
+          with-timeout CLOSE-TIMEOUT_: socket_.out.close
       success = true
     finally:
       abort-writer_
@@ -320,14 +332,28 @@ class WebSocket:
       if not success:
         catch: abort_
 
+  send-close-frame_ status-code/int -> none:
+    writer-semaphore_.down
+    try:
+      writer := WebSocketWriter.private_ this 2 --masking=is-client_ --opcode=OPCODE-CLOSE_
+      payload := ByteArray 2
+      BIG-ENDIAN.put-uint16 payload 0 status-code
+      writer.write payload
+      writer.close
+    finally:
+      critical-do --no-respect-deadline:
+        writer-semaphore_.up
+
   static add-client-upgrade-headers_ headers/Headers -> string:
     // The WebSocket nonce is not very important and does not need to be
     // cryptographically random.
     nonce := base64.encode (ByteArray 16: random 0x100)
-    headers.add "Upgrade" "websocket"
-    headers.add "Sec-WebSocket-Key" nonce
-    headers.add "Sec-WebSocket-Version" "13"
-    headers.add "Connection" "Upgrade"
+    // After a redirect, the headers already have these entries. A request must not
+    // have more than one key.
+    headers.set "Upgrade" "websocket"
+    headers.set "Sec-WebSocket-Key" nonce
+    headers.set "Sec-WebSocket-Version" "13"
+    headers.set "Connection" "Upgrade"
     return nonce
 
   static check-client-upgrade-response_ response/Response nonce/string -> none:
@@ -387,6 +413,10 @@ class WebSocket:
 A writer for writing a single message on a WebSocket connection.
 */
 class WebSocketWriter extends io.CloseableWriter:
+  // Payloads of up to this size are copied, so that they can be sent together with
+  // their header.
+  static MAX-COPY-SIZE_ ::= 1024
+
   owner_ /WebSocket? := ?
   size_ /int?
   remaining-in-fragment_ /int := 0
@@ -394,6 +424,10 @@ class WebSocketWriter extends io.CloseableWriter:
   masking_ /bool
   mask_/ByteArray? := null
   mask-offset_/int := 0
+  // The header of the current fragment, if it hasn't been sent yet. It is sent
+  // together with the start of the payload, since every write leads to a packet,
+  // and with TLS to a record, of its own.
+  pending-header_/ByteArray? := null
   // Pings and pongs can be interleaved with the fragments in a message.
   pending-pings_ /List := []
 
@@ -431,6 +465,13 @@ class WebSocketWriter extends io.CloseableWriter:
 
     return total-size
 
+  add-ping_ opcode/int payload -> none:
+    // It is enough to answer the last ping. The peer could otherwise fill the
+    // memory while we are in the middle of a message.
+    if opcode == OPCODE-PONG_:
+      pending-pings_ = pending-pings_.filter: it[0] != OPCODE-PONG_
+    pending-pings_.add [opcode, payload]
+
   write-any-ping_ -> none:
     while owner_ and pending-pings_.size != 0:
       assert: remaining-in-fragment_ == 0
@@ -442,20 +483,26 @@ class WebSocketWriter extends io.CloseableWriter:
       write-payload_ payload
 
   write-payload_ data/io.Data from/int=0 to/int=data.byte-size -> none:
-    if not masking_:
+    header := pending-header_ or #[]
+    pending-header_ = null
+    if not masking_ and to - from > MAX-COPY-SIZE_:
+      if not header.is-empty: owner_.write_ header
       owner_.write_ data from to
       return
     // Mask a copy, since the caller's data may be a string or reused after
-    // the write. The socket copies the data, so we can reuse the buffer.
-    scratch := ByteArray (min (to - from) 4096)
-    while from < to:
-      size := min (to - from) scratch.size
-      chunk := scratch[..size]
-      data.write-to-byte-array chunk --at=0 from (from + size)
-      mask-bytes_ chunk mask_ mask-offset_
-      owner_.write_ chunk
+    // the write. A small payload is copied to send it together with the header.
+    // The socket copies the data, so we can reuse the buffer.
+    scratch := ByteArray (min (header.size + to - from) 4096)
+    scratch.replace 0 header
+    at := header.size
+    while at > 0 or from < to:
+      size := min (to - from) (scratch.size - at)
+      data.write-to-byte-array scratch --at=at from (from + size)
+      if masking_: mask-bytes_ scratch[at..at + size] mask_ mask-offset_
+      owner_.write_ scratch 0 (at + size)
       from += size
       mask-offset_ += size
+      at = 0
 
   set-mask_ header/ByteArray -> none:
     if not masking_: return
@@ -493,7 +540,7 @@ class WebSocketWriter extends io.CloseableWriter:
       header[1] = remaining-in-fragment | masking-flag
 
     set-mask_ header
-    owner_.write_ header
+    pending-header_ = header
 
     return remaining-in-fragment
 
@@ -503,6 +550,8 @@ class WebSocketWriter extends io.CloseableWriter:
     try:
       if remaining-in-fragment_ != 0: throw "TOO_LITTLE_WRITTEN"
       if owner_:
+        // An empty message only consists of its header.
+        if pending-header_: write-payload_ #[]
         if size_ == null:
           // If size is null, we didn't know the size of the complete message ahead
           // of time, which means we didn't set the fin flag on the last packet.  Send
@@ -535,6 +584,10 @@ class WebSocketReader extends io.Reader:
   size /int?
 
   constructor.private_ .owner_ .fragment-reader_ .is-text .size:
+
+  /** See $super. */
+  content-size -> int?:
+    return size
 
   /**
   Returns a byte array, or null if the message has been fully read.

@@ -21,6 +21,8 @@ class Connection:
   current-writer_/io.CloseableWriter? := null
   current-reader_/io.Reader? := null
   write-closed_ := false
+  // The longest time a read of a message body may take. Null for no limit.
+  read-timeout_/Duration? := null
 
   // For testing.
   call-in-finalizer_/Lambda? := null
@@ -67,16 +69,20 @@ class Connection:
   drain -> none:
     drain_
 
+  // Finishes the previous exchange, so that the connection can be reused.
+  // Closes the connection if that isn't possible.
   drain_ -> none:
-    if write-closed_:
-      current-reader_ = null
+    // If a request body wasn't completed, then the peer would take the next
+    // request for the rest of the body. Completing the body would make the peer
+    // accept a truncated one.
+    // A body of unknown length only ends when the peer closes the connection, so
+    // there is nothing to gain from waiting for it.
+    if write-closed_ or current-writer_ or current-reader_ is UnknownContentLengthReader_:
       close
+      return
     if current-reader_:
       current-reader_.drain
       current-reader_ = null
-    if current-writer_:
-      current-writer_.close
-      current-writer_ = null
 
   /**
   Indicates to the other side that we won't be writing any more on this
@@ -119,12 +125,16 @@ class Connection:
 
   If both $content-length and a Content-Length header is given, they must
     match.
+
+  If $has-body is false, then a Content-Length of 0 is sent, unless this is a
+    connection upgrade or $omit-length is true.
   */
   send-headers -> io.CloseableWriter
       status/string headers/Headers
       --is-client-request/bool
       --content-length/int?
-      --has-body/bool:
+      --has-body/bool
+      --omit-length/bool=false:
     writer := socket_.out
     if current-writer_: throw "Previous request not completed"
     body-writer/io.CloseableWriter := ?
@@ -148,7 +158,7 @@ class Connection:
     else:
       // Return a writer that doesn't accept any data.
       body-writer = ContentLengthWriter_ this writer 0
-      if not headers.matches "Connection" "Upgrade":
+      if not omit-length and not headers.matches "Connection" "Upgrade":
         headers.set "Content-Length" "0"
 
     // Set this before doing blocking operations on the socket, so that we
@@ -159,13 +169,17 @@ class Connection:
     no-delay-restored := false
     try:
       set-no-delay_ false
-      writer.write status
-      headers.write-to writer
+      // Every write to the socket is expensive. With TLS, each of them is encrypted
+      // and sent as a record of its own.
+      buffer := io.Buffer
+      buffer.write status
+      headers.write-to buffer
       if is-client-request and host_:
-        writer.write "Host: $host_\r\n"
+        buffer.write "Host: $host_\r\n"
       if needs-to-write-chunked-header:
-        writer.write "Transfer-Encoding: chunked\r\n"
-      writer.write "\r\n"
+        buffer.write "Transfer-Encoding: chunked\r\n"
+      buffer.write "\r\n"
+      writer.write buffer.backing-array 0 buffer.size
       headers-written = true
     finally:
       // The TCP_NODELAY setter can throw if the peer has gone away. The nested
@@ -333,6 +347,13 @@ class Connection:
 
     return headers
 
+  // Calls the $block, which reads from the socket. Throws if it takes longer than
+  // the read-timeout.
+  with-read-timeout_ [block] -> any:
+    if not read-timeout_: return block.call
+    with-timeout read-timeout_: return block.call
+    unreachable
+
   reading-done_ reader/io.Reader:
     if current-reader_:
       if reader != current-reader_: throw "Read from reader that was already done"
@@ -371,7 +392,8 @@ class ContentLengthReader_ extends io.Reader:
     if read-from-wrapped_ >= content-size:
       connection_.reading-done_ this
       return null
-    data := reader_.read --max-size=(content-size - read-from-wrapped_)
+    data := connection_.with-read-timeout_:
+      reader_.read --max-size=(content-size - read-from-wrapped_)
     if not data:
       connection_.close
       throw io.Reader.UNEXPECTED-END-OF-READER
