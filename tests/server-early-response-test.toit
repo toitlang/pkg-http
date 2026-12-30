@@ -6,6 +6,7 @@ import expect show *
 import http
 import log
 import net
+import system
 
 /**
 Tests that a client gets the response of a handler that didn't read the whole
@@ -114,7 +115,13 @@ test-invalid-chunk network/net.Client size-line/ByteArray --error/string:
       "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to-byte-array
           + size-line
           + "\r\n0\r\n\r\nGET / HTTP/1.1\r\n\r\n".to-byte-array
-  expect-equals "HTTP/1.1 500 Internal Server error - $error" socket.in.read-line
+  // On Windows, SDKs before v2.0.0-alpha.199 can discard data that wasn't sent yet
+  // when the server closes the connection right after writing the 500 response.
+  is-old-windows := system.platform == system.PLATFORM-WINDOWS and
+      system.vm-sdk-version.starts-with "v2.0.0-alpha.1"
+  line := socket.in.read-line
+  if line or not is-old-windows:
+    expect-equals "HTTP/1.1 500 Internal Server error - $error" line
   // The server closes the connection.
   socket.in.drain
   expect-equals 1 handled
