@@ -349,6 +349,10 @@ class Server:
       request-logger = request-logger.with-tag "path" request.path
       request-logger.debug "incoming request"
       writer ::= ResponseWriter connection request request-logger
+      // The client might wait for us to close the connection. Don't keep the task
+      // busy until the read-timeout.
+      is-last := Connection.is-last-message_ request.version request.headers
+      if is-last: writer.headers.set "Connection" "close"
       unwind-block := : | exception |
         // If there's an error we can either send a 500 error message or close
         // the connection.  This depends on whether we had already sent the
@@ -368,6 +372,7 @@ class Server:
       // reset instead of the response. The timeout makes sure that 'close' doesn't
       // wait for it forever.
       with-timeout read-timeout: request.body.drain
+      if is-last: return false
       handling-tasks_.remove Task.current
       raise-signal_
     return false
